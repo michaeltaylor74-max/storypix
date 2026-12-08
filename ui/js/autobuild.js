@@ -5,12 +5,15 @@ import { api } from "./backend.js";
 import { uid, newSlide, newTitleSlide, layoutById, fmtTime, TRANSITION_SETS, STYLE_PRESETS, computeTimeline } from "./model.js";
 import { bestLayout } from "./layoutfit.js";
 import { fitShowTo } from "./music.js";
+import { beatAlign } from "./beatfit.js";
+import { hasBeats, askToDetect } from "./beats.js";
 import { key } from "./platform.js";
 
 function mulberry32(a) {
   return () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 }
 const MIX = {
+  single: { label: "One photo per slide", pref: 1, max: 1 },
   singles: { label: "Mostly one photo per slide", pref: 1.25, max: 2 },
   balanced: { label: "Balanced mix (1–4 per slide)", pref: 2.2, max: 4 },
   collage: { label: "Lots of collages (3–6 per slide)", pref: 3.6, max: 6 },
@@ -25,10 +28,10 @@ function initState() {
   return {
     source: "folder", folder: null, groups: [], probing: false,
     songs: app.project.music.map((t) => app.mediaById.get(t.mediaId)).filter(Boolean),
-    lengthMode: "music", customMin: 5,
+    lengthMode: "music", customMin: 5, alignToBeat: !!app.project.settings.alignToBeat,
     secPerSlide: 4.5, mix: "balanced", maxClip: 10, videoSound: false,
     transitions: "mixed", kenBurns: true, style: "frame", skipDupes: true,
-    order: "date", sectionTitles: true,
+    order: "date", folders: "sections", sectionTitles: true,
     openTitle: `Our Year ${year}`, openSub: "", closeTitle: "Thanks for an amazing year!",
     overflow: "pick", underflow: "longer", mode: "replace", seed: 12345,
   };
@@ -50,6 +53,7 @@ export async function openAutoBuild() {
       { label: "Build my show", primary: true, value: () => "build", validate: async () => {
         if (W.probing) { toast("Still reading the photos — one moment", "warn"); return false; }
         if (!gatherSections().some((s) => s.items.length)) { toast("Choose some photos first", "warn"); return false; }
+        if (aligning() && !(await ensureSongBeats())) { rerender(); return false; }
         return true;
       } },
     ],
@@ -103,7 +107,10 @@ async function chooseFolder(rerender) {
 
 function gatherSections() {
   const groups = W.source === "library" ? (W.libGroups ||= libraryGroups()) : W.groups;
-  return groups.filter((g) => g.include).map((g) => {
+  let picked = groups.filter((g) => g.include);
+  // mixed: one section holding everything, so the order runs across folders
+  if (W.folders === "mixed" && picked.length > 1) picked = [{ name: "", items: picked.flatMap((g) => g.items) }];
+  return picked.map((g) => {
     let items = g.items.slice();
     if (W.order === "date") items.sort((a, b) => (a.date || 0) - (b.date || 0) || a.name.localeCompare(b.name, undefined, { numeric: true }));
     else items.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
@@ -126,6 +133,29 @@ function musicTotal() {
   const cf = app.project.settings.musicCrossfade;
   const lens = W.songs.map((m) => m.duration || 0).filter((d) => d > 0);
   return lens.reduce((a, b) => a + b, 0) - Math.max(0, lens.length - 1) * cf;
+}
+
+// ---------------- beats
+// A song may have been analysed in the Music tab since it was added here.
+const withBeats = (m) => (hasBeats(m) || !hasBeats(app.mediaById.get(m.id)) ? m : { ...m, beats: app.mediaById.get(m.id).beats });
+// Slides added to the end start wherever the current show finishes, which the planner doesn't
+// know, so it can't time them to the music. "Fit show to music" can, once they're in place.
+const appending = () => W.mode === "append" && app.project.slides.length > 0;
+const aligning = () => W.alignToBeat && W.lengthMode === "music" && W.songs.length > 0 && !appending();
+
+/** Offers to detect the beats still missing. True once every song has them. */
+async function ensureSongBeats() {
+  W.songs = W.songs.map(withBeats);
+  const missing = [...new Map(W.songs.filter((m) => !hasBeats(m)).map((m) => [m.id, m])).values()];
+  if (!missing.length) return true;
+  const res = await askToDetect(missing);
+  if (!res) return false;
+  W.songs = W.songs.map((m) => (res.results.has(m.id) ? { ...m, beats: res.results.get(m.id) } : m));
+  // songs already in the show keep their result even if the wizard is cancelled
+  if ([...res.results.keys()].some((id) => app.mediaById.has(id))) {
+    change((p) => { for (const m of p.media) if (res.results.has(m.id)) m.beats = res.results.get(m.id); });
+  }
+  return W.songs.every(hasBeats);
 }
 
 // ---------------- the planner
@@ -151,7 +181,7 @@ function plan() {
   let S = P ? sFor(P) : 0;
   let keep = P, situation = "ok", fit = true;
   const k0 = S > 0 ? P / S : Infinity;
-  const minK = { singles: 1, balanced: 1.6, collage: 3 }[W.mix];
+  const minK = { single: 1, singles: 1, balanced: 1.6, collage: 3 }[W.mix];
   const maxSlideDur = Math.max(d * 1.9, 9);
   if (P && (avail <= d || S < 1 || k0 > mix.max)) {
     situation = avail <= d ? "videos" : "many";
@@ -159,7 +189,7 @@ function plan() {
       keep = Math.min(P, Math.max(1, Math.floor((mix.pref * avail) / (denom + mix.pref * 0.12 * d))));
       S = Math.max(1, Math.round(keep / mix.pref));
     } else if (W.overflow === "faster" && avail > d) {
-      S = Math.max(Math.ceil(P / 9), Math.round(Math.max(1, sFor(P))));
+      S = mix.max === 1 ? P : Math.max(Math.ceil(P / 9), Math.round(Math.max(1, sFor(P))));
     } else {
       S = Math.ceil(P / mix.pref);
       fit = false;
@@ -214,7 +244,9 @@ function plan() {
   secs.forEach((sec) => {
     const photos = sec.items.filter((x) => x.m.kind === "image");
     if (multi && W.sectionTitles && sec.items.length) slides.push(title(sec.name));
-    const m = photos.length ? Math.max(1, Math.min(photos.length, Math.round((S * photos.length) / Math.max(1, keptP)))) : 0;
+    // One photo per slide can't share S out by folder: rounding the folder quotas can keep more photos than S.
+    const share = Math.round((S * photos.length) / Math.max(1, keptP));
+    const m = mix.max === 1 || !photos.length ? photos.length : Math.max(1, Math.min(photos.length, share));
     // group sizes
     const sizes = [];
     let rem = photos.length;
@@ -289,6 +321,12 @@ function plan() {
       if (Math.abs(computeTimeline(fake).total - T) < 0.1) break;
     }
   }
+  let beat = null;
+  const songs = W.songs.map(withBeats);
+  if (aligning() && useMusic && songs.every(hasBeats)) {
+    fake.music = songs.map((m) => ({ mediaId: m.id, trimStart: 0, trimEnd: null, delay: 0 }));
+    beat = beatAlign(fake, new Map([...mb, ...songs.map((m) => [m.id, m])]));
+  }
   const total = computeTimeline(fake).total;
   const photoSlides = slides.filter((s) => s.tiles.length && !s.tiles.some((t) => mb.get(t.mediaId)?.kind === "video"));
   const perPhoto = photoSlides.length ? photoSlides.reduce((a, s) => a + s.duration / s.tiles.length, 0) / photoSlides.length : 0;
@@ -297,7 +335,7 @@ function plan() {
   return {
     slides, total, T, useMusic, P, keptP, V: vids.length, Tv, perPhoto, avgPer, avgDur, situation, numTitle,
     dupes: sections.reduce((a, s) => a + s.dupes, 0), photoSlides: photoSlides.length,
-    sections, mb,
+    sections, mb, beat,
   };
 }
 
@@ -309,16 +347,17 @@ function renderLeft(el, rr) {
 
   const groups = W.source === "library" ? (W.libGroups ||= libraryGroups()) : W.groups;
   const groupList = h("div", { class: "ab-groups" });
+  const mixed = W.folders === "mixed" && groups.length > 1; // section order and titles don't apply
   if (W.source === "folder" && !W.folder) groupList.append(h("p", { class: "muted" }, "No folder chosen yet."));
   groups.forEach((g, i) => {
     const mv = (d) => { const a = groups; const [x] = a.splice(i, 1); a.splice(Math.max(0, Math.min(a.length, i + d)), 0, x); rr(); };
     groupList.append(h("div", { class: `ab-group ${g.include ? "" : "off"}` },
       h("input", { type: "checkbox", checked: g.include, title: "Include this folder", onchange: (e) => { g.include = e.target.checked; rr(); } }),
       h("span", { class: "ab-order" }, i + 1),
-      h("input", { type: "text", class: "grow", value: g.name, title: "Section title shown in the show", onchange: (e) => { g.name = e.target.value; rr(); } }),
+      h("input", { type: "text", class: "grow", value: g.name, disabled: mixed, title: "Section title shown in the show", onchange: (e) => { g.name = e.target.value; rr(); } }),
       h("span", { class: "muted small nowrap" }, `📷 ${g.photos}  🎬 ${g.videos}`),
-      h("button", { class: "icon-btn", disabled: i === 0, title: "Earlier in the show", onclick: () => mv(-1) }, "↑"),
-      h("button", { class: "icon-btn", disabled: i === groups.length - 1, title: "Later in the show", onclick: () => mv(1) }, "↓")));
+      h("button", { class: "icon-btn", disabled: mixed || i === 0, title: "Earlier in the show", onclick: () => mv(-1) }, "↑"),
+      h("button", { class: "icon-btn", disabled: mixed || i === groups.length - 1, title: "Later in the show", onclick: () => mv(1) }, "↓")));
   });
 
   const songs = h("div", { class: "ab-songs" });
@@ -336,9 +375,13 @@ function renderLeft(el, rr) {
       h("button", { class: "btn primary", onclick: () => chooseFolder(rr) }, W.folder ? "Choose a different folder…" : "Choose folder…"),
       h("span", { class: "muted small path grow" }, W.folder || "")) : null,
     W.probing ? h("div", { class: "busy inline" }, h("span", { class: "spinner" }), "Reading photo dates and video lengths…") : null,
-    groups.length > 1 ? h("p", { class: "muted small" }, "Sub-folders become sections of the show. Untick to leave one out, use the arrows to set the order, and rename the titles if you like.") : null,
+    groups.length > 1 ? h("div", { class: "row wrap" },
+      h("span", { class: "lbl" }, "Sub-folders"), radio("folders", "sections", "Each is its own section"), radio("folders", "mixed", "Mix everything together")) : null,
+    groups.length > 1 ? h("p", { class: "muted small" }, mixed
+      ? "Photos and videos from all ticked folders are put in one order. Untick a folder to leave it out."
+      : "Untick to leave one out, use the arrows to set the order, and rename the titles if you like.") : null,
     groupList,
-    groups.length > 1 ? h("label", { class: "row check" }, h("input", { type: "checkbox", checked: W.sectionTitles, onchange: (e) => set("sectionTitles", e.target.checked) }), "Show a title slide at the start of each section") : null,
+    groups.length > 1 && !mixed ? h("label", { class: "row check" }, h("input", { type: "checkbox", checked: W.sectionTitles, onchange: (e) => set("sectionTitles", e.target.checked) }), "Show a title slide at the start of each section") : null,
     h("div", { class: "row wrap" },
       h("span", { class: "lbl" }, "Order photos by"), radio("order", "date", "Date taken"), radio("order", "name", "File name")),
     h("label", { class: "row check" }, h("input", { type: "checkbox", checked: W.skipDupes, onchange: (e) => set("skipDupes", e.target.checked) }), "Skip near-duplicates (burst shots taken within 2 seconds)"),
@@ -354,6 +397,14 @@ function renderLeft(el, rr) {
     } }, "＋ Add songs"),
     h("div", { class: "row wrap" },
       radio("lengthMode", "music", `Make the show as long as the music${W.songs.length ? ` (${fmtTime(musicTotal())})` : ""}`),
+      h("label", { class: "row check ab-beat", title: W.lengthMode !== "music" ? "Available when the show is as long as the music"
+        : appending() ? 'Not available with "Add to the end"' : "Every slide change lands on a beat of the music" },
+        h("input", { type: "checkbox", checked: W.alignToBeat && !appending(), disabled: W.lengthMode !== "music" || !W.songs.length || appending(), onchange: async (e) => {
+          W.alignToBeat = e.target.checked;
+          if (W.alignToBeat && !(await ensureSongBeats())) W.alignToBeat = false;
+          rr();
+        } }),
+        "Align to the beat"),
       radio("lengthMode", "custom", "Set a length:", num("customMin", 1, 60, 0.5, " minutes"))),
 
     h("h3", { class: "step" }, h("span", {}, "3"), "Pace & style"),
@@ -395,7 +446,7 @@ function renderSummary(el, rr) {
     const r = (val, label) => h("label", { class: "radio" }, h("input", { type: "radio", name: "overflow", checked: W.overflow === val, onchange: () => { W.overflow = val; rr(); } }), label);
     opts.push(h("div", { class: "ab-opts" },
       r("pick", `Use a selection of the best-spread photos (keeps the length)`),
-      r("faster", "Use them all, with more photos on each slide"),
+      r("faster", W.mix === "single" ? "Use them all, with less time on each photo" : "Use them all, with more photos on each slide"),
       r("longer", "Use them all and let the show run longer than the music")));
   } else if (p.situation === "few") {
     opts.push(h("div", { class: "note" }, `There are fewer photos than the length needs at ${W.secPerSlide}s per slide.`));
@@ -413,6 +464,8 @@ function renderSummary(el, rr) {
     h("div", { class: "kv" }, h("span", {}, "Slides"), h("b", {}, p.slides.length)),
     h("div", { class: "kv" }, h("span", {}, p.useMusic ? "Music length" : "Target length"), h("b", {}, fmtTime(p.T))),
     h("div", { class: "kv big" }, h("span", {}, "Show length"), h("b", {}, fmtTime(p.total))),
+    p.beat ? h("div", { class: "kv sub" }, h("span", {}, "Changes on the beat"), h("span", {}, `${p.beat.onBeat} of ${p.beat.changes}`)) : null,
+    aligning() && !p.beat && p.useMusic ? h("div", { class: "note" }, "The beat of some songs hasn't been detected yet. You'll be asked when you build.") : null,
     Math.abs(diff) > 3 && p.useMusic ? h("div", { class: `note ${diff > 0 ? "warn" : ""}` }, diff > 0 ? `Runs ${fmtTime(diff)} past the end of the music.` : `Music fades out; the show ends ${fmtTime(-diff)} early.`) : null,
     p.keptP ? h("div", { class: `pace ${paceCls}` },
       h("div", { class: "pace-num" }, `${pace.toFixed(1)}s`),
@@ -421,8 +474,9 @@ function renderSummary(el, rr) {
     opts,
     h("div", { class: "ab-mode" },
       app.project.slides.length ? h("div", { class: "row wrap" },
-        h("label", { class: "radio" }, h("input", { type: "radio", name: "mode", checked: W.mode === "replace", onchange: () => { W.mode = "replace"; } }), "Replace my current slides"),
-        h("label", { class: "radio" }, h("input", { type: "radio", name: "mode", checked: W.mode === "append", onchange: () => { W.mode = "append"; } }), "Add to the end")) : null,
+        h("label", { class: "radio" }, h("input", { type: "radio", name: "mode", checked: W.mode === "replace", onchange: () => { W.mode = "replace"; rr(); } }), "Replace my current slides"),
+        h("label", { class: "radio" }, h("input", { type: "radio", name: "mode", checked: W.mode === "append", onchange: () => { W.mode = "append"; rr(); } }), "Add to the end")) : null,
+      appending() && p.useMusic ? h("div", { class: "note" }, 'To change slides on the beat, build first, then tick "Align to the beat" on the Music tab and click "Fit show to music". That retimes the whole show.') : null,
       h("button", { class: "btn small ghost", title: "Try a different arrangement", onclick: () => { W.seed = Math.floor(Math.random() * 1e9); rr(); } }, "🎲 Shuffle the arrangement")),
     h("p", { class: "muted small" }, "Everything stays editable afterwards — change layouts, swap photos, trim videos, add text.")));
 }
@@ -440,8 +494,14 @@ async function commit() {
   const rest = [...p.mb.values()].filter((m) => !used.has(m.id) && !app.project.media.some((x) => x.path === m.path));
   if (rest.length) await addMediaItems(rest.map(({ id, ...r }) => r));
   for (const s of p.slides) for (const t of s.tiles) if (t.mediaId) t.mediaId = remap.get(t.mediaId) || t.mediaId;
-  const songs = await addMediaItems(W.songs.map(({ id, ...r }) => r));
+  const picked = W.songs.map(withBeats);
+  const songs = await addMediaItems(picked.map(({ id, ...r }) => r));
+  const adding = appending();
   change((proj) => {
+    // a song that was already in the library is reused, so give it the new beats
+    songs.forEach((m, i) => { const x = proj.media.find((y) => y.id === m.id); if (x && hasBeats(picked[i])) x.beats = picked[i].beats; });
+    // when adding to the end, keep a ticked box so "Fit show to music" aligns
+    if (W.lengthMode === "music" && (!adding || W.alignToBeat)) proj.settings.alignToBeat = !!W.alignToBeat;
     if (W.mode === "replace") proj.slides = p.slides;
     else proj.slides.push(...p.slides);
     if (songs.length) proj.music = songs.map((m) => ({ id: uid("a"), mediaId: m.id, trimStart: 0, trimEnd: null, volume: 1 }));

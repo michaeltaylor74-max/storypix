@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod beats;
+
 use storypix_engine::{export, media, model::MediaItem};
 use rayon::prelude::*;
 use serde::Serialize;
@@ -14,6 +16,7 @@ struct AppState {
     video_jobs: Mutex<Sender<MediaItem>>,
     cancel_export: Arc<AtomicBool>,
     exporting: Arc<AtomicBool>,
+    beats: Arc<beats::Beats>,
     cache_dir: PathBuf,
     data_dir: PathBuf,
 }
@@ -153,13 +156,23 @@ async fn list_folder(path: String) -> Vec<FolderGroup> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ImportResult {
-    items: Vec<MediaItem>,
+    items: Vec<ImportedItem>,
     failed: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ImportedItem {
+    #[serde(flatten)]
+    media: MediaItem,
+    /// A song whose beat was detected before, in this show or another.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    beats: Option<storypix_engine::beats::BeatInfo>,
 }
 
 /// Probe files (folders are expanded). `folders[i]` tags each file's group.
 #[tauri::command]
-async fn import_files(files: Vec<String>, folders: Option<Vec<String>>) -> ImportResult {
+async fn import_files(files: Vec<String>, folders: Option<Vec<String>>, app: AppHandle) -> ImportResult {
+    let cache = app.state::<AppState>().cache_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut list: Vec<(PathBuf, String)> = vec![];
         for (i, f) in files.iter().enumerate() {
@@ -195,7 +208,10 @@ async fn import_files(files: Vec<String>, folders: Option<Vec<String>>) -> Impor
         let mut failed = vec![];
         for r in results {
             match r {
-                Ok(m) => items.push(m),
+                Ok(m) => {
+                    let beats = (m.kind == "audio").then(|| beats::earlier(&cache, Path::new(&m.path))).flatten();
+                    items.push(ImportedItem { media: m, beats })
+                }
                 Err(e) => failed.push(e),
             }
         }
@@ -343,6 +359,16 @@ fn cancel_export(state: State<AppState>) {
     state.cancel_export.store(true, Ordering::SeqCst);
 }
 
+#[tauri::command]
+fn detect_beats(job: u32, songs: Vec<beats::Song>, force: bool, state: State<AppState>, app: AppHandle) {
+    beats::start(app, state.beats.clone(), state.cache_dir.clone(), job, songs, force);
+}
+
+#[tauri::command]
+fn cancel_beats(job: u32, state: State<AppState>) {
+    state.beats.cancel(job);
+}
+
 /// Only real, existing local files/folders with no quote characters.
 fn safe_existing(path: &str) -> bool {
     !path.contains('"') && media::is_local_media_path(path) && Path::new(path).exists()
@@ -448,6 +474,7 @@ fn main() {
                 video_jobs: Mutex::new(vtx),
                 cancel_export: Arc::new(AtomicBool::new(false)),
                 exporting: Arc::new(AtomicBool::new(false)),
+                beats: Default::default(),
                 cache_dir,
                 data_dir,
             });
@@ -470,6 +497,8 @@ fn main() {
             save_overlay,
             start_export,
             cancel_export,
+            detect_beats,
+            cancel_beats,
             reveal,
             open_path,
             cache_info,

@@ -224,6 +224,33 @@ pub fn probe(path: &Path) -> Result<MediaItem> {
     Ok(m)
 }
 
+/// When a video was taken, by the clock where it was taken (as photo EXIF dates are).
+/// Files that don't say which time zone that was get this computer's.
+fn video_date(tags: &serde_json::Value) -> Option<f64> {
+    use chrono::DateTime;
+    const ZONED: &str = "%Y-%m-%dT%H:%M:%S%z";
+    // Many cameras write 1970/1904 placeholders
+    let real = |t: i64| t > 946_684_800;
+    // iPhone: the camera's own time and zone
+    if let Some(dt) = tags["com.apple.quicktime.creationdate"].as_str().and_then(|d| DateTime::parse_from_str(d, ZONED).ok()) {
+        if real(dt.timestamp()) {
+            return Some(naive_ms(dt.naive_local()));
+        }
+    }
+    // everything else: a UTC time, which Samsung phones accompany with their zone
+    let dt = DateTime::parse_from_rfc3339(tags["creation_time"].as_str()?).ok()?;
+    if !real(dt.timestamp()) {
+        return None;
+    }
+    let zone = tags["com.samsung.android.utc_offset"]
+        .as_str()
+        .and_then(|z| DateTime::parse_from_str(&format!("2000-01-01T00:00:00{z}"), ZONED).ok());
+    Some(naive_ms(match zone {
+        Some(z) => dt.with_timezone(z.offset()).naive_local(),
+        None => dt.with_timezone(&chrono::Local).naive_local(),
+    }))
+}
+
 pub struct ProbeInfo {
     pub width: u32,
     pub height: u32,
@@ -280,15 +307,7 @@ pub fn ffprobe(path: &Path) -> Result<ProbeInfo> {
         }
     }
     info.duration = v["format"]["duration"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0.0);
-    if let Some(ct) = v["format"]["tags"]["creation_time"].as_str() {
-        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ct) {
-            let local = dt.with_timezone(&chrono::Local);
-            // Many cameras write 1970/1904 placeholders
-            if local.timestamp() > 946_684_800 {
-                info.date = Some(naive_ms(local.naive_local()));
-            }
-        }
-    }
+    info.date = video_date(&v["format"]["tags"]);
     Ok(info)
 }
 
@@ -331,7 +350,8 @@ pub fn load_image_scaled(path: &Path, max_w: u32, max_h: u32) -> Result<DynamicI
 }
 
 /// Mark a cached preview as recently used so the 30-day clean-up keeps it.
-fn touch(p: &Path) {
+/// Marks a cache file as recently used.
+pub fn touch(p: &Path) {
     if let Ok(f) = std::fs::File::options().write(true).open(p) {
         let _ = f.set_modified(std::time::SystemTime::now());
     }
@@ -484,6 +504,21 @@ pub fn decode_audio(path: &Path, start: f64, dur: Option<f64>) -> Result<Vec<f32
     Ok(samples)
 }
 
+/// Decodes a whole audio file to mono f32 PCM at `rate` Hz (for analysis, e.g. beat detection).
+pub fn decode_audio_mono(path: &Path, rate: u32) -> Result<Vec<f32>> {
+    let mut c = ffmpeg();
+    c.args(["-protocol_whitelist", "file,pipe,fd", "-i"]).arg(path);
+    c.args(["-vn", "-ac", "1", "-ar", &rate.to_string(), "-f", "f32le", "-"]);
+    let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut buf = vec![];
+    child.stdout.take().unwrap().read_to_end(&mut buf)?;
+    let status = child.wait()?;
+    if !status.success() || buf.is_empty() {
+        anyhow::bail!("couldn't decode {}", path.display());
+    }
+    Ok(buf.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+}
+
 /// Lists a folder: files directly inside the root are group "", files in any
 /// sub folder are grouped by their top-level sub folder name.
 pub fn list_folder(root: &Path) -> Vec<(String, Vec<PathBuf>)> {
@@ -519,4 +554,28 @@ pub fn list_folder(root: &Path) -> Vec<(String, Vec<PathBuf>)> {
     }
     walk(root, root, &mut groups, 0);
     groups.into_iter().collect()
+}
+
+#[cfg(test)]
+mod date_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn at(s: &str) -> Option<f64> {
+        Some(naive_ms(chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap()))
+    }
+
+    #[test]
+    fn video_date_uses_the_cameras_zone() {
+        let iphone = json!({ "creation_time": "2026-08-13T21:39:06.000000Z", "com.apple.quicktime.creationdate": "2026-08-13T15:39:05-0600" });
+        assert_eq!(video_date(&iphone), at("2026-08-13 15:39:05"));
+        let samsung = json!({ "creation_time": "2026-08-14T22:27:20.000000Z", "com.samsung.android.utc_offset": "-0600" });
+        assert_eq!(video_date(&samsung), at("2026-08-14 16:27:20"));
+    }
+
+    #[test]
+    fn video_date_ignores_placeholders() {
+        assert_eq!(video_date(&json!({ "creation_time": "1970-01-01T00:00:00.000000Z" })), None);
+        assert_eq!(video_date(&json!({})), None);
+    }
 }
