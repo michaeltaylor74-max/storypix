@@ -1,19 +1,23 @@
 //! Full video export: renders every frame and pipes it to ffmpeg (H.264 MP4).
 
 use crate::audio;
+use crate::encode::{self, HwEncoder};
 use crate::media::{self, ffmpeg};
 use crate::model::{Project, Slide};
 use crate::render::{self, ImgAsset, SlideAssets};
-use crate::timeline::{self, FrameSpec};
+use crate::timeline::{self, FrameSpec, Timeline};
+use crate::yuv;
 use anyhow::{anyhow, Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Instant;
 use tiny_skia::Pixmap;
 
@@ -32,8 +36,9 @@ pub struct ExportRequest {
     pub preset: String,
     /// The user has agreed to use files on network shares (\\\\server\\share).
     pub allow_network: bool,
-    /// "x264" (software, best quality per MB), "hardware" (the Mac's video hardware via
-    /// VideoToolbox, much faster on older Macs) or "auto" (hardware on a Mac when available).
+    /// "x264" (processor only, best quality per MB), or "hardware" / "auto" (the Mac's video
+    /// hardware or an NVIDIA, AMD or Intel graphics chip when it works, much faster; otherwise
+    /// the processor).
     pub encoder: String,
 }
 impl Default for ExportRequest {
@@ -63,62 +68,210 @@ pub struct Progress {
     pub eta: f64,
 }
 
+/// Frames of one clip, decoded by ffmpeg and read on their own thread so a few are
+/// always waiting.
 struct VideoReader {
-    child: Child,
-    out: ChildStdout,
-    w: u32,
-    h: u32,
+    decoder: Arc<Mutex<Decoder>>,
+    frames: Option<mpsc::Receiver<Pixmap>>,
+    thread: Option<JoinHandle<()>>,
     idx: i64,
     last: Option<Arc<Pixmap>>,
-    ended: bool,
+}
+
+/// The ffmpeg now decoding a clip, shared so that dropping the reader can stop it.
+#[derive(Default)]
+struct Decoder {
+    child: Option<Child>,
+    stopped: bool,
+}
+
+/// What to decode from a clip, and at what size.
+struct ClipSource {
+    path: PathBuf,
+    start: f64,
+    dur: f64,
+    w: u32,
+    h: u32,
+    fps: u32,
+    /// Piped as yuv420p (see `is_420`) rather than RGBA.
+    yuv: bool,
+    /// The export may use the graphics hardware.
+    hardware: bool,
+}
+
+/// Frames read ahead per clip (about 33 MB each at 4K).
+const CLIP_QUEUE: usize = 2;
+
+/// Graphics-chip video decoders to try, in order, before the processor.
+const HW_DECODERS: &[&str] = if cfg!(target_os = "windows") {
+    &["cuda", "d3d11va"]
+} else if cfg!(target_os = "macos") {
+    &["videotoolbox"]
+} else {
+    &["cuda", "vaapi"]
+};
+
+impl ClipSource {
+    fn command(&self, hwaccel: Option<&str>) -> Command {
+        let (convert, pix_fmt) = if self.yuv {
+            (":out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd,setsar=1,format=yuv420p", "yuv420p")
+        } else {
+            (":flags=bicubic,setsar=1", "rgba")
+        };
+        let mut c = ffmpeg();
+        if let Some(hw) = hwaccel {
+            c.args(["-hwaccel", hw]);
+        }
+        if self.start > 0.0 {
+            c.args(["-ss", &format!("{:.3}", self.start)]);
+        }
+        c.args(["-protocol_whitelist", "file,pipe,fd", "-i"]).arg(&self.path);
+        c.args(["-t", &format!("{:.3}", self.dur.max(0.05))]);
+        let filter = format!("fps={},scale={}:{}{convert}", self.fps, self.w, self.h);
+        c.args(["-an", "-vf", &filter, "-f", "rawvideo", "-pix_fmt", pix_fmt, "-"]);
+        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        c
+    }
 }
 
 impl VideoReader {
-    fn new(path: &Path, start: f64, dur: f64, w: u32, h: u32, fps: u32) -> Result<Self> {
-        let mut c = ffmpeg();
-        if start > 0.0 {
-            c.args(["-ss", &format!("{start:.3}")]);
-        }
-        c.args(["-protocol_whitelist", "file,pipe,fd", "-i"]).arg(path);
-        c.args(["-t", &format!("{:.3}", dur.max(0.05))]);
-        c.args([
-            "-an",
-            "-vf",
-            &format!("fps={fps},scale={w}:{h}:flags=bicubic,setsar=1"),
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-",
-        ]);
-        let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-        let out = child.stdout.take().unwrap();
-        Ok(Self { child, out, w, h, idx: -1, last: None, ended: false })
+    fn new(src: ClipSource, grade: Option<[f32; 12]>) -> Self {
+        let decoder = Arc::new(Mutex::new(Decoder::default()));
+        let shared = decoder.clone();
+        let (tx, rx) = mpsc::sync_channel(CLIP_QUEUE);
+        let thread = std::thread::spawn(move || read_clip(&src, grade, &shared, &tx));
+        Self { decoder, frames: Some(rx), thread: Some(thread), idx: -1, last: None }
     }
 
+    /// The clip's frame number `target`, or its last frame once the clip has ended.
     fn advance_to(&mut self, target: i64) -> Option<Arc<Pixmap>> {
-        while self.idx < target && !self.ended {
-            let mut buf = vec![0u8; (self.w * self.h * 4) as usize];
-            match self.out.read_exact(&mut buf) {
-                Ok(()) => {
-                    for px in buf.chunks_exact_mut(4) {
-                        px[3] = 255;
-                    }
-                    self.last = Pixmap::from_vec(buf, tiny_skia::IntSize::from_wh(self.w, self.h).unwrap()).map(Arc::new);
-                    self.idx += 1;
-                }
-                Err(_) => self.ended = true,
-            }
+        while self.idx < target {
+            let Some(Ok(frame)) = self.frames.as_ref().map(|f| f.recv()) else {
+                self.frames = None;
+                break;
+            };
+            self.last = Some(Arc::new(frame));
+            self.idx += 1;
         }
         self.last.clone()
     }
 }
 
+/// True for plain 4:2:0 video, which loses nothing by being piped as yuv420p. Clips with
+/// transparency, RGB or finer colour detail keep the RGBA path.
+fn is_420(path: &Path) -> bool {
+    media::command(&media::tools().ffprobe)
+        .args(["-v", "error", "-protocol_whitelist", "file,pipe,fd", "-select_streams", "v:0"])
+        .args(["-show_entries", "stream=pix_fmt", "-of", "default=nw=1:nk=1"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|o| {
+            let fmt = String::from_utf8_lossy(&o.stdout);
+            matches!(fmt.lines().next(), Some("yuv420p" | "yuvj420p" | "yuv420p10le" | "yuv420p12le" | "nv12" | "p010le"))
+        })
+}
+
+/// Runs until the clip ends or the reader is dropped. A graphics chip that cannot decode
+/// the clip, or gives up part way, hands over to the next decoder from the same frame.
+fn read_clip(src: &ClipSource, grade: Option<[f32; 12]>, decoder: &Mutex<Decoder>, frames: &SyncSender<Pixmap>) {
+    // Clips on the RGBA path are unusual formats: leave those to the processor.
+    let hardware = if src.hardware && src.yuv { HW_DECODERS } else { &[] };
+    let mut sent = 0;
+    for hwaccel in hardware.iter().map(|h| Some(*h)).chain([None]) {
+        let out = {
+            let mut d = decoder.lock().unwrap();
+            if d.stopped {
+                return;
+            }
+            let Ok(mut child) = src.command(hwaccel).spawn() else { return };
+            let out = child.stdout.take().unwrap();
+            d.child = Some(child);
+            out
+        };
+        if !pass_frames(out, src, grade, &mut sent, frames) {
+            return;
+        }
+        let child = decoder.lock().unwrap().child.take();
+        let finished = child.is_some_and(|mut c| c.wait().is_ok_and(|s| s.success()));
+        if finished && sent > 0 {
+            return;
+        }
+    }
+}
+
+/// Convert and queue one ffmpeg's frames, skipping the `sent` already queued by an earlier
+/// one. False once nobody wants any more.
+fn pass_frames(mut out: ChildStdout, src: &ClipSource, grade: Option<[f32; 12]>, sent: &mut u64, frames: &SyncSender<Pixmap>) -> bool {
+    let Some(size) = tiny_skia::IntSize::from_wh(src.w, src.h) else { return false };
+    let (w, h) = (src.w as usize, src.h as usize);
+    let mut raw = vec![0u8; if src.yuv { yuv::frame_len(w, h) } else { w * h * 4 }];
+    let mut n = 0;
+    while out.read_exact(&mut raw).is_ok() {
+        n += 1;
+        if n <= *sent {
+            continue;
+        }
+        let rgba = if src.yuv {
+            let mut rgba = vec![0u8; w * h * 4];
+            yuv::to_rgba(&raw, w, h, &mut rgba);
+            rgba
+        } else {
+            let mut rgba = raw.clone();
+            for px in rgba.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+            rgba
+        };
+        let Some(mut frame) = Pixmap::from_vec(rgba, size) else { return false };
+        if let Some(m) = &grade {
+            render::apply_grade(&mut frame, m);
+        }
+        if frames.send(frame).is_err() {
+            return false;
+        }
+        *sent += 1;
+    }
+    true
+}
+
 impl Drop for VideoReader {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // Stop ffmpeg and close the queue first, so the thread cannot be left waiting.
+        {
+            let mut d = self.decoder.lock().unwrap();
+            d.stopped = true;
+            if let Some(c) = &mut d.child {
+                let _ = c.kill();
+            }
+        }
+        self.frames = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        if let Some(mut c) = self.decoder.lock().unwrap().child.take() {
+            let _ = c.wait();
+        }
     }
+}
+
+/// Start reading the clip in tile `ti` of slide `si` (None for photos and unusable clips).
+fn open_clip(project: &Project, si: usize, ti: usize, w: u32, h: u32, fps: u32, hardware: bool) -> Option<VideoReader> {
+    let slide = &project.slides[si];
+    let tile = &slide.tiles[ti];
+    let m = project.media(tile.media_id.as_deref()?)?;
+    if m.kind != "video" {
+        return None;
+    }
+    let (vw, vh) = video_size(slide, ti, project, w, h)?;
+    let clip_end = tile.trim_end.unwrap_or(m.duration).min(m.duration);
+    let len = (clip_end - tile.trim_start).max(0.05).min(slide.duration + 0.5);
+    let grade = tile.grade.as_ref().and_then(crate::model::grade_matrix);
+    // Ordinary video comes through the pipe as YUV, which is much smaller than RGBA.
+    let path = PathBuf::from(&m.path);
+    let yuv = is_420(&path);
+    Some(VideoReader::new(ClipSource { path, start: tile.trim_start, dur: len, w: vw, h: vh, fps, yuv, hardware }, grade))
 }
 
 fn even(x: f64) -> u32 {
@@ -227,35 +380,56 @@ pub fn export(req: &ExportRequest, cancel: &AtomicBool, progress: impl Fn(Progre
         return Err(anyhow!("Export cancelled"));
     }
 
-    // ---- encoder
+    // ---- video
     let out_path = PathBuf::from(&req.out_path);
+    let job = VideoJob { req, project, tl: &tl, wav: &wav, out_path: &out_path, w, h, fps, frames };
+    let hw = encode::choose(&req.encoder, w, h, fps);
+    let mut result = encode_video(&job, hw, cancel, &progress);
+    // A graphics card can still refuse a real export (driver trouble, too many programs using
+    // it). If that happens right at the start, do the export on the processor instead.
+    if hw.is_some() && !cancel.load(Ordering::Relaxed) && matches!(&result, Err((_, written)) if *written <= 2 * fps as u64) {
+        result = encode_video(&job, None, cancel, &progress);
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    if let Err((e, _)) = result {
+        let _ = std::fs::remove_file(&out_path);
+        return Err(e);
+    }
+    progress(Progress { phase: "Done".into(), frac: 1.0, frame: frames, frames, eta: 0.0 });
+    Ok(())
+}
+
+struct VideoJob<'a> {
+    req: &'a ExportRequest,
+    project: &'a Project,
+    tl: &'a Timeline,
+    wav: &'a Path,
+    out_path: &'a Path,
+    w: u32,
+    h: u32,
+    fps: u32,
+    frames: u64,
+}
+
+/// Render every frame into one ffmpeg run. On failure also returns how many frames the
+/// encoder had accepted.
+fn encode_video(job: &VideoJob, hw: Option<HwEncoder>, cancel: &AtomicBool, progress: &impl Fn(Progress)) -> Result<(), (anyhow::Error, u64)> {
+    let &VideoJob { req, wav, out_path, w, h, fps, .. } = job;
     let mut enc = ffmpeg()
         .args(["-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{w}x{h}"), "-r", &fps.to_string(), "-protocol_whitelist", "pipe,fd", "-i", "-"])
         .args(["-protocol_whitelist", "file,pipe,fd", "-i"])
-        .arg(&wav)
-        .args([
-            "-map",
-            "0:v",
-            "-map",
-            "1:a",
-        ])
-        .args(video_codec_args(req, w, h, fps))
-        .args([
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-movflags",
-            "+faststart",
-            "-shortest",
-        ])
-        .arg(&out_path)
+        .arg(wav)
+        .args(["-map", "0:v", "-map", "1:a"])
+        .args(encode::codec_args(hw, req.crf, &req.preset, w, h, fps))
+        .args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-shortest"])
+        .arg(out_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .context("Could not start ffmpeg, the video engine that comes with StoryPix. Try reinstalling StoryPix.")?;
-    let mut stdin = enc.stdin.take().unwrap();
+        .context("Could not start ffmpeg, the video engine that comes with StoryPix. Try reinstalling StoryPix.")
+        .map_err(|e| (e, 0))?;
+    let stdin = enc.stdin.take().unwrap();
     let mut stderr = enc.stderr.take().unwrap();
     let err_thread = std::thread::spawn(move || {
         let mut s = String::new();
@@ -263,68 +437,123 @@ pub fn export(req: &ExportRequest, cancel: &AtomicBool, progress: impl Fn(Progre
         s
     });
 
-    let mut assets: HashMap<usize, Arc<SlideAssets>> = HashMap::new();
-    let mut readers: HashMap<(usize, usize), VideoReader> = HashMap::new();
-    let started = Instant::now();
-    let batch = fps as u64;
-    let mut f0 = 0u64;
-    let result: Result<()> = (|| {
+    // Rendering and encoding overlap: finished frames queue up for a thread that feeds ffmpeg.
+    // Chunk and queue are sized to keep 4K memory use modest (about 33 MB per frame).
+    let chunk = rayon::current_num_threads().clamp(4, 12);
+    let written = AtomicU64::new(0);
+    let result: Result<()> = std::thread::scope(|scope| {
+        let (frame_tx, frame_rx) = mpsc::sync_channel::<Pixmap>(chunk / 2);
+        let written = &written;
+        let writer = scope.spawn(move || write_frames(stdin, frame_rx, cancel, written));
+        let rendered = render_frames(job, chunk as u64, frame_tx, written, cancel, progress);
+        if rendered.is_err() {
+            // also releases the writer if it is waiting on ffmpeg
+            let _ = enc.kill();
+        }
+        let wrote = writer.join().unwrap_or_else(|_| Err(anyhow!("Encoder stopped")));
+        rendered.and(wrote)
+    });
+    let done = written.load(Ordering::Relaxed);
+    if result.is_err() {
+        let _ = enc.kill();
+    }
+    let status = enc.wait().map_err(|e| (e.into(), done))?;
+    let errtext = err_thread.join().unwrap_or_default();
+    result.map_err(|e| (e, done))?;
+    if !status.success() {
+        return Err((anyhow!("ffmpeg failed: {}", errtext.lines().rev().take(5).collect::<Vec<_>>().join(" | ")), done));
+    }
+    Ok(())
+}
+
+/// Feed frames to ffmpeg in order; closing its input afterwards ends the video.
+fn write_frames(mut stdin: ChildStdin, frames: mpsc::Receiver<Pixmap>, cancel: &AtomicBool, written: &AtomicU64) -> Result<()> {
+    for frame in frames {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("Export cancelled"));
+        }
+        stdin.write_all(frame.data()).map_err(|e| anyhow!("Encoder stopped: {e}"))?;
+        written.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Render all frames, `chunk` at a time, and send them on in order. Stops quietly if the
+/// receiving end has gone (the writer reports why).
+fn render_frames(
+    job: &VideoJob,
+    chunk: u64,
+    out: SyncSender<Pixmap>,
+    written: &AtomicU64,
+    cancel: &AtomicBool,
+    progress: &impl Fn(Progress),
+) -> Result<()> {
+    let &VideoJob { req, project, tl, w, h, fps, frames, .. } = job;
+    std::thread::scope(|scope| {
+        // Slide pictures are loaded ahead of time on their own thread, in show order.
+        let (want_tx, want_rx) = mpsc::channel::<usize>();
+        let (ready_tx, ready_rx) = mpsc::channel::<(usize, SlideAssets)>();
+        scope.spawn(move || {
+            for i in want_rx {
+                let s = &project.slides[i];
+                let loaded = load_slide_assets(project, s, req.overlays.get(&s.id), w, h);
+                if ready_tx.send((i, loaded)).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut next_load = 0usize;
+        let mut assets: HashMap<usize, Arc<SlideAssets>> = HashMap::new();
+        let mut readers: HashMap<(usize, usize), VideoReader> = HashMap::new();
+        let mut next_clips = 0usize;
+        let started = Instant::now();
+        let mut f0 = 0u64;
         while f0 < frames {
             if cancel.load(Ordering::Relaxed) {
                 return Err(anyhow!("Export cancelled"));
             }
-            let f1 = (f0 + batch).min(frames);
+            let f1 = (f0 + chunk).min(frames);
             let specs: Vec<FrameSpec> = (f0..f1)
-                .map(|f| timeline::frame_at(project, &tl, f as f64 / fps as f64).unwrap())
+                .map(|f| timeline::frame_at(project, tl, f as f64 / fps as f64).unwrap())
                 .collect();
-            // slides needed in this batch
+            // slides needed in this chunk
             let mut needed: Vec<usize> = specs.iter().flat_map(|s| [Some(s.b), s.a.map(|a| a.0)]).flatten().collect();
             needed.sort();
             needed.dedup();
             let min_needed = needed[0];
             assets.retain(|k, _| *k >= min_needed);
             readers.retain(|k, _| k.0 >= min_needed);
-            let missing: Vec<usize> = needed.iter().copied().filter(|i| !assets.contains_key(i)).collect();
-            let loaded: Vec<(usize, SlideAssets)> = missing
-                .par_iter()
-                .map(|&i| {
-                    let s = &project.slides[i];
-                    (i, load_slide_assets(project, s, req.overlays.get(&s.id), w, h))
-                })
-                .collect();
-            for (i, a) in loaded {
+            // ask for these slides and the two after them, then wait only for these
+            let ahead = (needed[needed.len() - 1] + 2).min(project.slides.len() - 1);
+            while next_load <= ahead {
+                let _ = want_tx.send(next_load);
+                next_load += 1;
+            }
+            while needed.iter().any(|i| !assets.contains_key(i)) {
+                let (i, a) = ready_rx.recv().map_err(|_| anyhow!("Could not load the pictures for a slide."))?;
                 assets.insert(i, Arc::new(a));
             }
-            // video frames, sequential per reader
+            // start clips one slide early, so ffmpeg has opened and seeked before they show
+            let clips_to = (needed[needed.len() - 1] + 1).min(project.slides.len() - 1);
+            while next_clips <= clips_to {
+                for ti in 0..project.slides[next_clips].tiles.len() {
+                    if let Some(r) = open_clip(project, next_clips, ti, w, h, fps, job.req.encoder != "x264") {
+                        readers.insert((next_clips, ti), r);
+                    }
+                }
+                next_clips += 1;
+            }
+            // video frames, in order for each clip
             let mut vframes: Vec<HashMap<usize, Vec<Option<Arc<Pixmap>>>>> = Vec::with_capacity(specs.len());
             for spec in &specs {
                 let mut map = HashMap::new();
                 for (si, lt) in [Some((spec.b, spec.b_lt)), spec.a].into_iter().flatten() {
                     let slide = &project.slides[si];
                     let mut v = vec![None; slide.tiles.len()];
-                    for (ti, tile) in slide.tiles.iter().enumerate() {
-                        let Some(m) = tile.media_id.as_deref().and_then(|id| project.media(id)) else { continue };
-                        if m.kind != "video" {
-                            continue;
-                        }
-                        if !readers.contains_key(&(si, ti)) {
-                            let Some((vw, vh)) = video_size(slide, ti, project, w, h) else { continue };
-                            let clip_end = tile.trim_end.unwrap_or(m.duration).min(m.duration);
-                            let len = (clip_end - tile.trim_start).max(0.05).min(slide.duration + 0.5);
-                            match VideoReader::new(Path::new(&m.path), tile.trim_start, len, vw, vh, fps) {
-                                Ok(r) => {
-                                    readers.insert((si, ti), r);
-                                }
-                                Err(_) => continue,
-                            }
-                        }
-                        let r = readers.get_mut(&(si, ti)).unwrap();
-                        let target = (lt * fps as f64 + 1e-6).floor().max(0.0) as i64;
-                        v[ti] = r.advance_to(target);
-                        if let (Some(f), Some(gm)) = (v[ti].as_ref(), tile.grade.as_ref().and_then(crate::model::grade_matrix)) {
-                            let mut g = (**f).clone();
-                            render::apply_grade(&mut g, &gm);
-                            v[ti] = Some(Arc::new(g));
+                    for (ti, frame) in v.iter_mut().enumerate() {
+                        if let Some(r) = readers.get_mut(&(si, ti)) {
+                            let target = (lt * fps as f64 + 1e-6).floor().max(0.0) as i64;
+                            *frame = r.advance_to(target);
                         }
                     }
                     map.insert(si, v);
@@ -352,87 +581,18 @@ pub fn export(req: &ExportRequest, cancel: &AtomicBool, progress: impl Fn(Progre
                     frame
                 })
                 .collect();
-            for pm in rendered {
-                stdin.write_all(pm.data()).map_err(|e| anyhow!("Encoder stopped: {e}"))?;
+            for frame in rendered {
+                if out.send(frame).is_err() {
+                    return Ok(());
+                }
             }
             f0 = f1;
+            let done = written.load(Ordering::Relaxed);
             let el = started.elapsed().as_secs_f64();
-            let frac = f0 as f64 / frames as f64;
+            let frac = done as f64 / frames as f64;
             let eta = if frac > 0.0 { el / frac * (1.0 - frac) } else { 0.0 };
-            progress(Progress { phase: "Rendering video".into(), frac: 0.03 + 0.96 * frac, frame: f0, frames, eta });
+            progress(Progress { phase: "Rendering video".into(), frac: 0.03 + 0.96 * frac, frame: done, frames, eta });
         }
         Ok(())
-    })();
-    readers.clear();
-    drop(stdin);
-    if result.is_err() {
-        let _ = enc.kill();
-    }
-    let status = enc.wait()?;
-    let errtext = err_thread.join().unwrap_or_default();
-    let _ = std::fs::remove_dir_all(&tmp);
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(&out_path);
-        return Err(e);
-    }
-    if !status.success() {
-        return Err(anyhow!("ffmpeg failed: {}", errtext.lines().rev().take(5).collect::<Vec<_>>().join(" | ")));
-    }
-    progress(Progress { phase: "Done".into(), frac: 1.0, frame: frames, frames, eta: 0.0 });
-    Ok(())
-}
-
-
-/// True when this ffmpeg can encode H.264 with the Mac's video hardware (VideoToolbox).
-/// Checked once with a tiny test encode; always false on Windows/Linux.
-pub fn hardware_encoder_available() -> bool {
-    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OK.get_or_init(|| {
-        if !cfg!(target_os = "macos") {
-            return false;
-        }
-        ffmpeg()
-            .args(["-f", "lavfi", "-i", "testsrc2=s=320x180:d=0.2", "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "1M", "-f", "null", "-"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
     })
-}
-
-/// Video encoder settings for the finished MP4.
-fn video_codec_args(req: &ExportRequest, w: u32, h: u32, fps: u32) -> Vec<String> {
-    let want_hw = match req.encoder.as_str() {
-        "hardware" => true,
-        "x264" => false,
-        _ => cfg!(target_os = "macos"),
-    };
-    if want_hw && hardware_encoder_available() {
-        // Bitrate scaled from ~12 Mbit/s for 1080p30 at "High"; lower CRF = higher quality = more bits.
-        let base = match req.crf {
-            0..=16 => 16.0,
-            17..=19 => 12.0,
-            _ => 8.0,
-        };
-        let scale = (w as f64 * h as f64 * fps as f64) / (1920.0 * 1080.0 * 30.0);
-        let kbps = ((base * scale.max(0.25)) * 1000.0).round() as u64;
-        return vec![
-            "-c:v".into(), "h264_videotoolbox".into(),
-            "-b:v".into(), format!("{kbps}k"),
-            "-maxrate".into(), format!("{}k", kbps * 3 / 2),
-            "-bufsize".into(), format!("{}k", kbps * 2),
-            "-profile:v".into(), "high".into(),
-            "-allow_sw".into(), "1".into(),
-            "-g".into(), (fps * 2).to_string(),
-            "-pix_fmt".into(), "yuv420p".into(),
-        ];
-    }
-    vec![
-        "-c:v".into(), "libx264".into(),
-        "-preset".into(), req.preset.clone(),
-        "-crf".into(), req.crf.to_string(),
-        "-pix_fmt".into(), "yuv420p".into(),
-        "-profile:v".into(), "high".into(),
-    ]
 }
