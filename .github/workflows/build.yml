@@ -142,6 +142,8 @@ jobs:
     runs-on: macos-latest
     permissions:
       contents: read
+    outputs:
+      signed: ${{ steps.sign.outputs.signed }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -227,6 +229,58 @@ jobs:
           awk -v d="$D" 'BEGIN { exit !(d > 12) }'
           git checkout -- engine/examples/render_test.rs
 
+      # Apple signing. Runs only when the repository has the Apple secrets
+      # (see packaging/mac-signing.md); without them the Mac build stays unsigned as before.
+      - name: Set up Apple signing (skipped when the secrets aren't set)
+        id: sign
+        env:
+          P12_BASE64: ${{ secrets.APPLE_CERTIFICATE }}
+          P12_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          API_KEY_ID: ${{ secrets.APPLE_API_KEY }}
+          API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          set -e
+          fail() { echo "::error title=Apple signing setup failed::$1"; exit 1; }
+          if [ -z "$P12_BASE64" ]; then
+            echo "::notice title=Mac build is unsigned::No Apple certificate secret found, so this Mac build is not signed or notarised."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [ -n "$P12_PASSWORD" ] || fail "APPLE_CERTIFICATE_PASSWORD is missing"
+          [ -n "$API_KEY_ID" ] || fail "APPLE_API_KEY is missing"
+          [ -n "$API_ISSUER" ] || fail "APPLE_API_ISSUER is missing"
+          [ -n "$API_KEY_P8" ] || fail "APPLE_API_KEY_P8 is missing"
+
+          # A throw-away keychain that exists only on this build machine.
+          KC="$RUNNER_TEMP/storypix-signing.keychain-db"
+          KC_PW="$(uuidgen)"
+          security create-keychain -p "$KC_PW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KC_PW" "$KC"
+          printf '%s' "$P12_BASE64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/cert.p12" || fail "APPLE_CERTIFICATE is not valid base64"
+          security import "$RUNNER_TEMP/cert.p12" -P "$P12_PASSWORD" -f pkcs12 -k "$KC" -T /usr/bin/codesign >/dev/null || fail "could not open the .p12 (wrong password?)"
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PW" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+
+          ID=$(security find-identity -v -p codesigning "$KC" | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)
+          [ -n "$ID" ] || fail "the certificate is not a valid 'Developer ID Application' certificate"
+          echo "Signing as: $ID"
+
+          printf '%s\n' "$API_KEY_P8" > "$RUNNER_TEMP/AuthKey.p8"
+          chmod 600 "$RUNNER_TEMP/AuthKey.p8"
+          grep -q "BEGIN PRIVATE KEY" "$RUNNER_TEMP/AuthKey.p8" || fail "APPLE_API_KEY_P8 should be the full text of the .p8 file"
+
+          # Tauri reads these: it signs the app + ffmpeg, then has Apple notarise the app.
+          {
+            echo "APPLE_SIGNING_IDENTITY=$ID"
+            echo "APPLE_API_KEY=$API_KEY_ID"
+            echo "APPLE_API_ISSUER=$API_ISSUER"
+            echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/AuthKey.p8"
+          } >> "$GITHUB_ENV"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
       - name: Build app (universal) + disk image
         working-directory: src-tauri
         run: |
@@ -235,7 +289,31 @@ jobs:
             { grep -E -i -B2 "error|failed" ../tauri.log | tail -n 25; echo ===; tail -n 10 ../tauri.log; } | cut -c1-220 | perl -pe 's/%/%25/g; s/\r//g; s/\n/%0A/g' | { printf '::error title=app build failed::'; cat; echo; }
             exit 1; }
 
+      - name: Notarise the disk image
+        if: steps.sign.outputs.signed == 'true'
+        run: |
+          set -e
+          DMG=$(ls target/universal-apple-darwin/release/bundle/dmg/*.dmg | head -1)
+          codesign --verify --verbose=2 "$DMG"
+          xcrun notarytool submit "$DMG" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" --wait --timeout 45m 2>&1 | tee notary.log
+          if ! grep -q "status: Accepted" notary.log; then
+            SUB=$(sed -n 's/^ *id: *//p' notary.log | head -1)
+            [ -n "$SUB" ] && xcrun notarytool log "$SUB" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" | tee notary-detail.log || true
+            { tail -n 5 notary.log; echo ===; grep -E '"(message|path|severity)"' notary-detail.log 2>/dev/null | head -n 30; } | cut -c1-220 \
+              | perl -pe 's/%/%25/g; s/\r//g; s/\n/%0A/g' | { printf '::error title=Apple rejected the disk image::'; cat; echo; }
+            exit 1
+          fi
+          xcrun stapler staple "$DMG"
+
+      - name: Remove signing keys from the build machine
+        if: always() && steps.sign.outputs.signed == 'true'
+        run: |
+          rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/cert.p12"
+          security delete-keychain "$RUNNER_TEMP/storypix-signing.keychain-db" || true
+
       - name: Check the app starts
+        env:
+          SIGNED: ${{ steps.sign.outputs.signed }}
         run: |
           exec > >(tee check.log) 2>&1
           trap 'rc=$?; [ $rc -ne 0 ] && tail -n 30 check.log | cut -c1-220 | perl -pe "s/%/%25/g; s/\r//g; s/\n/%0A/g" | { printf "::error title=app check failed::"; cat; echo; }' EXIT
@@ -244,6 +322,20 @@ jobs:
           ls -l "$APP/Contents/MacOS"
           for b in "$APP"/Contents/MacOS/*; do lipo -info "$b"; done
           codesign --verify --deep --verbose=2 "$APP"
+          if [ "$SIGNED" = "true" ]; then
+            # The same checks a Mac makes on first open: signed by a Developer ID, and notarised by Apple.
+            codesign --verify --deep --strict --verbose=2 "$APP"
+            for b in "$APP"/Contents/MacOS/*; do
+              codesign -dvv "$b" 2>&1 | grep -q "Authority=Developer ID Application" || { echo "$b is not signed with the Developer ID"; exit 1; }
+              codesign -dvv "$b" 2>&1 | grep -E -q "flags=.*runtime" || { echo "$b is missing the hardened runtime"; exit 1; }
+            done
+            xcrun stapler validate "$APP"
+            spctl --assess --type execute -vv "$APP"
+            DMG=$(ls target/universal-apple-darwin/release/bundle/dmg/*.dmg | head -1)
+            xcrun stapler validate "$DMG"
+            spctl --assess --type open --context context:primary-signature -vv "$DMG"
+            echo "Gatekeeper accepts the app and the disk image"
+          fi
           "$APP/Contents/MacOS/ffmpeg" -hide_banner -version | head -1
           BIN=$(ls "$APP"/Contents/MacOS/ | grep -v -E '^(ffmpeg|ffprobe)$' | head -1)
           "$APP/Contents/MacOS/$BIN" & PID=$!
@@ -302,6 +394,8 @@ jobs:
           cat dist/SHA256SUMS.txt
 
       - name: Write release notes
+        env:
+          MAC_SIGNED: ${{ needs.build-mac.outputs.signed }}
         run: |
           {
             echo "**Easiest on Windows:** get StoryPix from the [Microsoft Store](https://apps.microsoft.com/detail/9PNKJMJP633J). No warnings, and it updates itself."
@@ -316,7 +410,10 @@ jobs:
             echo "- Edge says *isn't commonly downloaded*: hover the download, click **⋯ → Keep → Show more → Keep anyway**."
             echo "- Blue *Windows protected your PC* box: click **More info → Run anyway**."
             echo
-            if [ -f dist/StoryPix-Mac-beta.dmg ]; then
+            if [ -f dist/StoryPix-Mac-beta.dmg ] && [ "$MAC_SIGNED" = "true" ]; then
+              echo "**Mac beta:** signed and checked (notarised) by Apple, so it opens without any warning. The Mac's video engine is built from FFmpeg and x264 source code, attached below as *-source.tar.gz (GPL)."
+              echo
+            elif [ -f dist/StoryPix-Mac-beta.dmg ]; then
               echo "**Mac beta:** the first time, macOS says it can't check StoryPix for malware. Click **Done**, then open **System Settings → Privacy & Security** (older macOS: **System Preferences → Security & Privacy**), scroll down and click **Open Anyway** next to StoryPix within an hour. The Mac's video engine is built from FFmpeg and x264 source code, attached below as *-source.tar.gz (GPL)."
               echo
             fi
