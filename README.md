@@ -115,7 +115,8 @@ Save with Ctrl+S to keep a `.storypix` file.
 - Video clips: trim, mute / unmute, volume; music automatically dips under clip sound
   (and you can lower music manually per slide)
 - Auto Build with folder ordering, burst-duplicate skipping and pacing advice
-- Undo / redo, autosave & crash recovery, relink moved files when opening on another PC
+- Swap two photos on a slide (Shift-click the second one, then Swap)
+- Undo / redo, autosave (reopens right where you left off), relink moved files when opening on another PC
 
 \* HEIC decoding depends on the bundled ffmpeg build.
 

@@ -3,7 +3,7 @@ import { app, on, emit, currentIndex } from "./state.js";
 import { computeTimeline, frameAt, musicEnvelope, musicSchedule, fmtTime } from "./model.js";
 import { drawFrame } from "./render.js";
 import { stageCanvas, requestDraw } from "./editor.js";
-import { assets } from "./assets.js";
+import { assets, setVideoSrc } from "./assets.js";
 import { h } from "./ui.js";
 
 let tl = null, env = null, sched = null;
@@ -88,7 +88,7 @@ export function stop(selectSlideAtPlayhead = true) {
       const id = app.project.slides[spec.b].id;
       app.sel.slides = new Set([id]);
       app.sel.current = id;
-      app.sel.tile = app.sel.text = null;
+      app.sel.tile = app.sel.tile2 = app.sel.text = null;
       keepHead = true;
       emit("select");
       keepHead = false;
@@ -117,7 +117,7 @@ function ensureVideo(slide, tile, lt, playing) {
     v = document.createElement("video");
     v.preload = "auto";
     v.playsInline = true;
-    v.src = assets.videoSrc(m);
+    setVideoSrc(v, assets.videoSrc(m));
     v.currentTime = want;
     videos.set(key, v);
   }
@@ -213,6 +213,6 @@ function previewStill(t) {
   previewStill._t = setTimeout(() => {
     if (app.playing || !spec) return;
     const id = app.project.slides[spec.b].id;
-    if (app.sel.current !== id) { app.sel.slides = new Set([id]); app.sel.current = id; app.sel.tile = app.sel.text = null; emit("select"); app.playhead = t; syncUi(); }
+    if (app.sel.current !== id) { app.sel.slides = new Set([id]); app.sel.current = id; app.sel.tile = app.sel.tile2 = app.sel.text = null; emit("select"); app.playhead = t; syncUi(); }
   }, 600);
 }

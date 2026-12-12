@@ -449,7 +449,7 @@ async function commit() {
   });
   W.libGroups = null;
   const first = p.slides[0];
-  app.sel.slides = new Set([first.id]); app.sel.current = first.id; app.sel.tile = app.sel.text = null;
+  app.sel.slides = new Set([first.id]); app.sel.current = first.id; app.sel.tile = app.sel.tile2 = app.sel.text = null;
   emit("select");
   toast(`Built ${p.slides.length} slides · ${fmtTime(computeTimeline(app.project).total)}. Press ▶ to watch it.`, "ok", 6000);
 }

@@ -1,6 +1,6 @@
 // Right panel: settings for the selected text box, photo box and slide.
 import { h, toast, slider, select, field, confirmBox } from "./ui.js";
-import { app, on, change, currentSlide, currentTile, currentText, selectedSlides, selectItem, beginGesture, gestureUpdate, endGesture, applyLayout, applyStylePreset, emit } from "./state.js";
+import { app, on, change, currentSlide, currentTile, currentText, selectedSlides, selectItem, swapTiles, beginGesture, gestureUpdate, endGesture, applyLayout, applyStylePreset, emit } from "./state.js";
 import { fontLabel, TRANSITIONS, MOTIONS, FONTS, LAYOUTS, STYLE_PRESETS, layoutRects, fmtTime, slideKind, newText, GRADE_LOOKS, GRADE_PRESETS, emptyGrade, isGraded } from "./model.js";
 import { bestLayout } from "./layoutfit.js";
 import { addTextBox, addPhotoBox } from "./editor.js";
@@ -13,7 +13,7 @@ let root, layoutCount = null;
 
 export function initProps(el) {
   root = el;
-  on("change", (d) => { if (!d?.light) render(); });
+  on("change", (d) => { if (!d?.light && !d?.keepProps) render(); });
   on("select", () => { layoutCount = null; render(); });
   on("focus", (what) => {
     render();
@@ -26,6 +26,12 @@ export function initProps(el) {
 }
 
 const live = (fn) => (v) => { beginGesture(); fn(v); gestureUpdate(); };
+// A colour box. Choosing a colour never rebuilds this panel, so the colour picker stays open while you
+// try as many colours as you like (on a Mac the system colour wheel closes if its box is rebuilt).
+// It goes away when you click somewhere else. Each colour you settle on is one undo step.
+const colourInput = (value, apply) => h("input", { type: "color", value,
+  oninput: (e) => { beginGesture(); apply(e.target.value); gestureUpdate(); },
+  onchange: (e) => { beginGesture(); apply(e.target.value); gestureUpdate(); endGesture({ keepProps: true }); } });
 const section = (title, ...kids) => h("div", { class: "props-group" }, h("h3", { class: "section" }, title), ...kids);
 const seg = (opts, value, onpick) => h("div", { class: "seg" }, opts.map(([v, l, tip]) => h("button", { class: value === v ? "on" : "", title: tip || "", onclick: () => onpick(v) }, l)));
 
@@ -54,7 +60,7 @@ function textPanel(s, t) {
     field("Font", select([...new Set([...FONTS, t.font])].map((f) => ({ id: f, label: fontLabel(f) })), t.font, (v) => change(() => { t.font = v; }))),
     slider({ label: "Size", min: 16, max: 240, step: 1, value: t.size, fmt: (v) => `${v}`, oninput: live((v) => { t.size = v; }), onchange: endGesture }),
     h("div", { class: "row" }, h("span", { class: "lbl" }, "Colour"),
-      h("input", { type: "color", value: t.color, oninput: live((e) => { t.color = e.target.value; }), onchange: endGesture }),
+      colourInput(t.color, (v) => { t.color = v; }),
       h("button", { class: `tog ${t.bold ? "on" : ""}`, onclick: () => change(() => { t.bold = !t.bold; }) }, h("b", {}, "B")),
       h("button", { class: `tog ${t.italic ? "on" : ""}`, onclick: () => change(() => { t.italic = !t.italic; }) }, h("i", {}, "I"))),
     h("div", { class: "row" }, h("span", { class: "lbl" }, "Align"),
@@ -65,7 +71,7 @@ function textPanel(s, t) {
       h("label", { class: "check" }, h("input", { type: "checkbox", checked: t.outline, onchange: (e) => change(() => { t.outline = e.target.checked; }) }), "Outline")),
     field("Backing", select([{ id: "none", label: "None" }, { id: "dark", label: "Dark band" }, { id: "light", label: "Light band" }, { id: "custom", label: "Custom colour" }], bgVal, (v) =>
       change(() => { t.bg = v === "none" ? "" : v === "dark" ? "rgba(0,0,0,0.5)" : v === "light" ? "rgba(255,255,255,0.75)" : "#1d4ed8cc"; if (v === "light" && t.color === "#ffffff") t.color = "#111111"; }))),
-    bgVal === "custom" ? field("Backing colour", h("input", { type: "color", value: t.bg.slice(0, 7), onchange: (e) => change(() => { t.bg = e.target.value + "cc"; }) })) : null,
+    bgVal === "custom" ? field("Backing colour", colourInput(t.bg.slice(0, 7), (v) => { t.bg = v + "cc"; })) : null,
     h("div", { class: "btn-row" },
       h("button", { class: "btn small", onclick: () => change(() => { t.rect = { x: 0.05, y: t.rect.y, w: 0.9, h: t.rect.h }; }) }, "↔ Full width"),
       h("button", { class: "btn small danger", onclick: () => { change(() => { s.texts = s.texts.filter((x) => x.id !== t.id); }); selectItem(null); } }, "Delete text")));
@@ -84,6 +90,17 @@ function tilePanel(s, t) {
     h("button", { class: "btn small", disabled: !app.libSel.size, title: "Use the photo selected in the library", onclick: () => change(() => { t.mediaId = [...app.libSel][0]; t.focusX = t.focusY = 0.5; t.zoom = 1; }) }, m ? "Replace with selected" : "Fill with selected"),
     m ? h("button", { class: "btn small", onclick: () => change(() => { t.mediaId = null; }) }, "Clear") : null,
     h("button", { class: "btn small danger", onclick: () => { change(() => { s.tiles = s.tiles.filter((x) => x.id !== t.id); }); selectItem(null); } }, "Delete box")));
+  // swap two photos on this slide
+  const others = s.tiles.filter((x) => x.id !== t.id);
+  if (others.length) {
+    const second = others.find((x) => x.id === app.sel.tile2);
+    const doSwap = (o) => { if (swapTiles(s.id, t.id, o.id)) toast("Photos swapped", "ok", 1500); };
+    kids.push(h("div", { class: "btn-row" },
+      second ? h("button", { class: "btn small primary", onclick: () => doSwap(second) }, "⇄ Swap these two photos")
+        : others.length === 1 ? h("button", { class: "btn small", title: "The two photos trade places", onclick: () => doSwap(others[0]) }, "⇄ Swap with the other photo")
+        : h("button", { class: `btn small ${app.swapPick ? "primary" : ""}`, title: "Then click the photo to swap it with", onclick: () => { app.swapPick = !app.swapPick; emit("select"); } }, app.swapPick ? "Click the other photo… (Esc to cancel)" : "⇄ Swap with another photo…")));
+    if (!second && others.length > 1) kids.push(h("p", { class: "muted small" }, "Or hold Shift and click a second photo on the slide, then press Swap."));
+  }
   if (m) {
     kids.push(field("Fit", seg([["fill", "Fill box", "Crop to fill the box (keeps proportions)"], ["fit", "Whole photo", "Show the entire photo (keeps proportions)"], ["stretch", "Stretch", "Squash/stretch to the box shape — distorts the photo"]], t.fit, async (v) => {
       if (v === "stretch") {
@@ -220,7 +237,7 @@ function slidePanel(s) {
     h("button", { class: `preset ${s.stylePreset === k ? "on" : ""}`, onclick: () => applyAll((x) => applyStylePreset(x, k)) }, p.label)));
   out.append(section("Photo frames", presetBtns,
     slider({ label: "Border", min: 0, max: 40, step: 1, value: s.style.border, fmt: (v) => `${v}px`, oninput: live((v) => targets().forEach((x) => { x.style.border = v; x.stylePreset = null; })), onchange: endGesture }),
-    h("div", { class: "row" }, h("span", { class: "lbl" }, "Border colour"), h("input", { type: "color", value: s.style.borderColor, oninput: live((e) => targets().forEach((x) => { x.style.borderColor = e.target.value; })), onchange: endGesture })),
+    h("div", { class: "row" }, h("span", { class: "lbl" }, "Border colour"), colourInput(s.style.borderColor, (v) => targets().forEach((x) => { x.style.borderColor = v; }))),
     slider({ label: "Corners", min: 0, max: 80, step: 1, value: s.style.radius, fmt: (v) => `${v}px`, oninput: live((v) => targets().forEach((x) => { x.style.radius = v; x.stylePreset = null; })), onchange: endGesture }),
     h("label", { class: "row check" }, h("input", { type: "checkbox", checked: s.style.shadow, onchange: (e) => applyAll((x) => { x.style.shadow = e.target.checked; }) }), "Drop shadow")));
 
@@ -229,8 +246,8 @@ function slidePanel(s) {
   out.append(section("Background",
     seg([["blur", "Blurred photo"], ["color", "Colour"], ["gradient", "Gradient"]], bg.kind, (v) => applyAll((x) => { x.background.kind = v; })),
     bg.kind !== "blur" ? h("div", { class: "row" }, h("span", { class: "lbl" }, "Colours"),
-      h("input", { type: "color", value: bg.color, oninput: live((e) => targets().forEach((x) => { x.background.color = e.target.value; })), onchange: endGesture }),
-      bg.kind === "gradient" ? h("input", { type: "color", value: bg.color2, oninput: live((e) => targets().forEach((x) => { x.background.color2 = e.target.value; })), onchange: endGesture }) : null) : null));
+      colourInput(bg.color, (v) => targets().forEach((x) => { x.background.color = v; })),
+      bg.kind === "gradient" ? colourInput(bg.color2, (v) => targets().forEach((x) => { x.background.color2 = v; })) : null) : null));
 
   // text & sound
   out.append(section("Text animation",

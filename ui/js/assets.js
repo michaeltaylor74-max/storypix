@@ -1,5 +1,26 @@
 // Image cache for thumbnails / preview proxies. Calls onLoad listeners so views can redraw.
 import { fileSrc } from "./backend.js";
+import { canvasFilterWorks } from "./platform.js";
+
+// Where the webview can't colour a canvas with a filter (Mac, Linux), colour looks are made by
+// reading the picture's pixels, which is only allowed if it was loaded "cross-origin readable".
+// If the webview refuses to load it that way, load it the ordinary way (shown, but uncoloured).
+const needsPixels = () => !canvasFilterWorks();
+/** Point a <video> at a file so that its frames can be recoloured in the preview on every platform. */
+export function setVideoSrc(v, src) {
+  if (src && needsPixels()) {
+    v.crossOrigin = "anonymous";
+    v.addEventListener("error", (e) => {
+      if (!v.hasAttribute("crossorigin")) return;
+      e.stopImmediatePropagation();
+      const t = v.currentTime;
+      v.removeAttribute("crossorigin");
+      v.src = src;
+      if (t) { try { v.currentTime = t; } catch {} }
+    });
+  }
+  v.src = src;
+}
 
 const cache = new Map(); // key -> {img, ok}
 const listeners = new Set();
@@ -62,8 +83,8 @@ function pumpStills(self) {
     else setTimeout(() => finish(true), 30);
     setTimeout(() => finish(v.readyState >= 2), 600);
   }, { once: true });
+  setVideoSrc(v, self.videoSrc(job.m)); // (its own retry runs before the handler below)
   v.addEventListener("error", () => finish(false), { once: true });
-  v.src = self.videoSrc(job.m);
   if (!v.src) finish(false);
 }
 
@@ -90,7 +111,11 @@ export const assets = {
       cache.set(path, e);
       img.decoding = "async";
       img.onload = () => { e.ok = true; notify(); };
-      img.onerror = () => { e.ok = false; e.failed = true; };
+      img.onerror = () => {
+        if (img.hasAttribute("crossorigin")) { img.removeAttribute("crossorigin"); img.src = fileSrc(path); return; }
+        e.ok = false; e.failed = true;
+      };
+      if (needsPixels()) img.crossOrigin = "anonymous";
       img.src = fileSrc(path);
       if (cache.size > 1500) {
         for (const [k, v] of cache) { if (k.includes("_p.")) { cache.delete(k); break; } }

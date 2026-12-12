@@ -19,7 +19,7 @@ export const app = {
   dirty: false,
   autosaveDirty: false,
   mediaById: new Map(),
-  sel: { slides: new Set(), current: null, tile: null, text: null },
+  sel: { slides: new Set(), current: null, tile: null, tile2: null, text: null },
   panMode: false,
   playing: false,
   playhead: 0,
@@ -58,7 +58,8 @@ export function change(fn, { undo = true } = {}) {
 let gestureOpen = false;
 export function beginGesture() { if (!gestureOpen) { snapshot(); gestureOpen = true; } }
 export function gestureUpdate() { markDirty(); emit("change", { light: true }); }
-export function endGesture() { if (gestureOpen) { gestureOpen = false; emit("change"); } }
+/** keepProps: finish the step without rebuilding the settings panel (so an open colour picker stays open). */
+export function endGesture({ keepProps = false } = {}) { if (gestureOpen) { gestureOpen = false; emit("change", keepProps ? { keepProps: true } : undefined); } }
 
 export function undo() {
   if (!undoStack.length) return;
@@ -82,7 +83,7 @@ export function setProject(p, filePath = null) {
   reindex();
   // Never trust preview paths stored in a show file; they are regenerated from the cache.
   for (const m of app.project.media) { m.thumb = null; m.proxy = null; delete m.missing; delete m.error; }
-  app.sel = { slides: new Set(), current: app.project.slides[0]?.id || null, tile: null, text: null };
+  app.sel = { slides: new Set(), current: app.project.slides[0]?.id || null, tile: null, tile2: null, text: null };
   if (app.sel.current) app.sel.slides.add(app.sel.current);
   app.libSel.clear();
   app.dirty = false;
@@ -97,11 +98,12 @@ function fixSelection() {
   for (const id of [...app.sel.slides]) if (!ids.has(id)) app.sel.slides.delete(id);
   if (!ids.has(app.sel.current)) {
     app.sel.current = [...app.sel.slides][0] || app.project.slides[0]?.id || null;
-    app.sel.tile = app.sel.text = null;
+    app.sel.tile = app.sel.tile2 = app.sel.text = null;
   }
   const s = currentSlide();
   if (s) {
     if (app.sel.tile && !s.tiles.some((t) => t.id === app.sel.tile)) app.sel.tile = null;
+    if (app.sel.tile2 && (!app.sel.tile || !s.tiles.some((t) => t.id === app.sel.tile2))) app.sel.tile2 = null;
     if (app.sel.text && !s.texts.some((t) => t.id === app.sel.text)) app.sel.text = null;
     if (!app.sel.slides.size) app.sel.slides.add(s.id);
   }
@@ -125,15 +127,42 @@ export function selectSlide(id, mode = "single") {
   } else app.sel.slides = new Set([id]);
   if (mode !== "range") app.sel.current = id;
   else if (!app.sel.slides.has(app.sel.current)) app.sel.current = id;
-  app.sel.tile = app.sel.text = null;
+  app.sel.tile = app.sel.tile2 = app.sel.text = null;
   app.panMode = false;
+  app.swapPick = false;
   emit("select");
 }
 export function selectItem(kind, id) {
   app.sel.tile = kind === "tile" ? id : null;
+  app.sel.tile2 = null;
   app.sel.text = kind === "text" ? id : null;
+  app.swapPick = false;
   if (kind !== "tile") app.panMode = false;
   emit("select");
+}
+/** Pick (or un-pick) a second photo box on the current slide, ready to swap with the selected one. */
+export function selectSecondTile(id) {
+  if (!app.sel.tile || app.sel.tile === id) return;
+  app.sel.tile2 = app.sel.tile2 === id ? null : id;
+  app.panMode = false;
+  emit("select");
+}
+// What belongs to the photo (and so moves with it in a swap); the box keeps its place, size and tilt.
+const TILE_CONTENT = ["mediaId", "fit", "focusX", "focusY", "zoom", "motion", "motionAmount", "trimStart", "trimEnd", "muted", "volume", "kb", "grade"];
+/** Swap the photos / videos of two boxes on a slide. The boxes themselves stay where they are. */
+export function swapTiles(slideId, idA, idB) {
+  let done = false;
+  change((p) => {
+    const s = p.slides.find((x) => x.id === slideId);
+    const a = s?.tiles.find((t) => t.id === idA), b = s?.tiles.find((t) => t.id === idB);
+    if (!a || !b || a === b) return;
+    for (const k of TILE_CONTENT) { const v = a[k]; a[k] = b[k]; b[k] = v; }
+    done = true;
+  });
+  app.swapPick = false;
+  app.sel.tile2 = null;
+  emit("select");
+  return done;
 }
 
 export function slideDefaults() {
@@ -247,7 +276,7 @@ export function insertSlides(slides, index = null) {
   if (slides.length) {
     app.sel.slides = new Set(slides.map((s) => s.id));
     app.sel.current = slides[0].id;
-    app.sel.tile = app.sel.text = null;
+    app.sel.tile = app.sel.tile2 = app.sel.text = null;
     emit("select");
   }
 }

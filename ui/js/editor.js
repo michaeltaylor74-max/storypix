@@ -1,6 +1,6 @@
 // Centre stage: draws the current slide and lets you move / resize / rotate boxes.
 import { h, toast } from "./ui.js";
-import { app, on, emit, change, currentSlide, selectItem, beginGesture, gestureUpdate, endGesture, insertSlides, slideForMedia } from "./state.js";
+import { app, on, emit, change, currentSlide, selectItem, selectSecondTile, swapTiles, beginGesture, gestureUpdate, endGesture, insertSlides, slideForMedia } from "./state.js";
 import { drawSlide } from "./render.js";
 import { assets } from "./assets.js";
 import { openTrim } from "./trim.js";
@@ -80,12 +80,14 @@ function buildOverlay() {
   const mk = (kind, item) => {
     const r = item.rect;
     const sel = (kind === "tile" ? app.sel.tile : app.sel.text) === item.id;
+    const sel2 = kind === "tile" && app.sel.tile2 === item.id;
+    const cand = kind === "tile" && app.swapPick && app.sel.tile && !sel;
     const box = h("div", {
-      class: `box ${kind} ${sel ? "sel" : ""} ${sel && app.panMode ? "pan" : ""}`,
+      class: `box ${kind} ${sel ? "sel" : ""} ${sel2 ? "sel2" : ""} ${cand ? "swap-cand" : ""} ${sel && app.panMode ? "pan" : ""}`,
       style: { left: `${r.x * 100}%`, top: `${r.y * 100}%`, width: `${r.w * 100}%`, height: `${r.h * 100}%`, transform: `rotate(${item.rotation || 0}deg)` },
       "data-id": item.id,
     });
-    if (sel && !app.panMode) {
+    if (sel && !app.panMode && !app.sel.tile2) {
       for (const hd of ["nw", "n", "ne", "e", "se", "s", "sw", "w"]) box.append(h("div", { class: `hd hd-${hd}`, "data-h": hd }));
       if (kind === "tile") box.append(h("div", { class: "hd-rot", "data-h": "rot", title: "Drag to rotate" }));
     }
@@ -104,7 +106,22 @@ function buildOverlay() {
   if (app.panMode && app.sel.tile) {
     banner.textContent = "Drag the photo to reposition it · scroll to zoom · double-click or Esc when done";
     banner.style.display = "block";
+  } else if (app.swapPick && app.sel.tile) {
+    banner.textContent = "Now click the photo to swap it with · Esc to cancel";
+    banner.style.display = "block";
+  } else if (app.sel.tile && app.sel.tile2) {
+    // two photos picked: offer the swap right on the slide
+    const btn = h("button", { class: "btn primary swap-btn", title: "The two photos trade places; the boxes stay where they are", onclick: () => swapSelected() }, "⇄ Swap these two photos");
+    btn.addEventListener("pointerdown", (e) => e.stopPropagation());
+    overlay.append(btn);
   }
+}
+
+/** Swap the two picked photos on the current slide. */
+export function swapSelected() {
+  const s = currentSlide();
+  if (!s || !app.sel.tile || !app.sel.tile2) return;
+  if (swapTiles(s.id, app.sel.tile, app.sel.tile2)) toast("Photos swapped", "ok", 1500);
 }
 
 function onBoxDown(e, kind, item, box) {
@@ -112,6 +129,12 @@ function onBoxDown(e, kind, item, box) {
   e.stopPropagation();
   const s = currentSlide();
   const handle = e.target.dataset?.h;
+  if (kind === "tile" && !handle && app.sel.tile && app.sel.tile !== item.id) {
+    // "Swap with another photo…" was pressed: this click chooses the other photo
+    if (app.swapPick) { if (swapTiles(s.id, app.sel.tile, item.id)) toast("Photos swapped", "ok", 1500); return; }
+    // Shift / Ctrl / ⌘ + click picks a second photo (to swap the two)
+    if (e.shiftKey || e.ctrlKey || e.metaKey) { selectSecondTile(item.id); return; }
+  }
   if ((kind === "tile" ? app.sel.tile : app.sel.text) !== item.id) {
     selectItem(kind, item.id);
     if (kind === "tile") app.panMode = false;

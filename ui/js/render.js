@@ -1,7 +1,7 @@
 // Canvas renderer for editor, thumbnails and preview. Mirrors engine/src/render.rs.
 import { textAnim, frameAt, easeCubic, hash32, clamp, tileFrame, gradeMatrix } from "./model.js";
 import { assets } from "./assets.js";
-import { FONT_FALLBACK } from "./platform.js";
+import { FONT_FALLBACK, canvasFilterWorks } from "./platform.js";
 
 function roundRectPath(ctx, w, h, r) {
   r = Math.max(0, Math.min(r, w / 2, h / 2));
@@ -16,8 +16,8 @@ function tileTransform(ctx, g, rot, dx = 0, dy = 0) {
   ctx.translate(-g.w / 2, -g.h / 2);
 }
 
-// ---- colour grading: an SVG colour-matrix filter used as the canvas filter (same maths as the export)
-const CAN_FILTER = typeof CanvasRenderingContext2D !== "undefined" && "filter" in CanvasRenderingContext2D.prototype;
+// ---- colour grading (same maths as the export). Where the webview can filter a canvas (Windows) an
+// SVG colour-matrix filter does the work; elsewhere (Mac, Linux) the pixels are recoloured directly.
 const gradeIds = new Map();
 let gradeDefs = null;
 function gradeFilterId(mx) {
@@ -61,7 +61,7 @@ function gradedCopy(src, mx) {
     c = document.createElement("canvas");
     c.width = w; c.height = h;
     const x = c.getContext("2d");
-    if (CAN_FILTER) {
+    if (canvasFilterWorks()) {
       // made once with the colour filter, then reused every frame (no pixel reading needed)
       x.filter = `url(#${gradeFilterId(mx)})`;
       x.drawImage(src, 0, 0);
@@ -71,26 +71,56 @@ function gradedCopy(src, mx) {
       return c;
     }
     x.drawImage(src, 0, 0);
-    const d = x.getImageData(0, 0, w, h), p = d.data;
-    for (let i = 0; i < p.length; i += 4) {
-      const r = p[i] / 255, g = p[i + 1] / 255, b = p[i + 2] / 255;
-      for (let ch = 0; ch < 3; ch++) p[i + ch] = Math.max(0, Math.min(1, mx[ch * 4] * r + mx[ch * 4 + 1] * g + mx[ch * 4 + 2] * b + mx[ch * 4 + 3])) * 255 + 0.5;
-    }
-    x.putImageData(d, 0, 0);
+    recolour(x, w, h, mx);
   } catch { c = src; } // e.g. a protected picture: show it ungraded
   if (per.size > 4) per.delete(per.keys().next().value);
   per.set(key, c);
   return c;
 }
+/** Recolour every pixel of a canvas with a 3x4 colour matrix (the same sum the export does). */
+function recolour(x, w, h, mx) {
+  const d = x.getImageData(0, 0, w, h), p = d.data; // a clamped array: values are rounded and kept in 0..255
+  const m0 = mx[0], m1 = mx[1], m2 = mx[2], m3 = mx[3] * 255, m4 = mx[4], m5 = mx[5], m6 = mx[6], m7 = mx[7] * 255, m8 = mx[8], m9 = mx[9], m10 = mx[10], m11 = mx[11] * 255;
+  for (let i = 0; i < p.length; i += 4) {
+    const r = p[i], g = p[i + 1], b = p[i + 2];
+    p[i] = m0 * r + m1 * g + m2 * b + m3;
+    p[i + 1] = m4 * r + m5 * g + m6 * b + m7;
+    p[i + 2] = m8 * r + m9 * g + m10 * b + m11;
+  }
+  x.putImageData(d, 0, 0);
+}
+// A playing video where the canvas can't be filtered: recolour the current frame on a small working canvas.
+const videoFrames = new WeakMap();
+function gradedVideoFrame(v, mx) {
+  let e = videoFrames.get(v);
+  if (!e) { e = { c: document.createElement("canvas"), key: "", bad: false }; videoFrames.set(v, e); }
+  if (e.bad) return v;
+  const vw = v.videoWidth, vh = v.videoHeight;
+  if (!vw || !vh) return v;
+  const s = Math.min(1, 960 / Math.max(vw, vh));
+  const w = Math.max(2, Math.round(vw * s)), h = Math.max(2, Math.round(vh * s));
+  const key = `${v.currentTime}|${w}x${h}|${mx.join(",")}`;
+  if (key === e.key) return e.c;
+  try {
+    if (e.c.width !== w || e.c.height !== h) { e.c.width = w; e.c.height = h; e.x = null; }
+    e.x ||= e.c.getContext("2d", { willReadFrequently: true });
+    e.x.drawImage(v, 0, 0, w, h);
+    recolour(e.x, w, h, mx);
+    e.key = key;
+    return e.c;
+  } catch { e.bad = true; return v; } // a protected video: show it ungraded
+}
 /** Draw a photo / video frame with the box's colour grade applied. */
 export function drawGraded(ctx, src, grade, ...rect) {
   const mx = gradeMatrix(grade);
   if (!mx) return ctx.drawImage(src, ...rect);
-  if (CAN_FILTER && src instanceof HTMLVideoElement) {
-    const prev = ctx.filter;
-    ctx.filter = `url(#${gradeFilterId(mx)})`;
-    ctx.drawImage(src, ...rect);
-    ctx.filter = prev;
+  if (src instanceof HTMLVideoElement) {
+    if (canvasFilterWorks()) {
+      const prev = ctx.filter;
+      ctx.filter = `url(#${gradeFilterId(mx)})`;
+      ctx.drawImage(src, ...rect);
+      ctx.filter = prev;
+    } else ctx.drawImage(gradedVideoFrame(src, mx), ...rect);
   } else ctx.drawImage(gradedCopy(src, mx), ...rect);
 }
 

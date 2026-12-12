@@ -319,3 +319,9 @@ h3.step span { background: var(--accent); color: var(--accent-ink); width: 22px;
 .zs-preview { width: 100%; height: auto; background: #000; border-radius: 6px; }
 .btn-col { display: flex; flex-direction: column; gap: 6px; }
 .modal.wide:has(.zs) { width: min(1180px, 96vw); }
+
+/* swapping two photos */
+.box.sel2 { outline: 2px dashed var(--accent); }
+.box.swap-cand { cursor: pointer; outline: 2px dashed rgba(255,255,255,.7); }
+.box.swap-cand:hover { outline: 3px solid var(--accent); background: color-mix(in srgb, var(--accent) 15%, transparent); }
+.swap-btn { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); z-index: 5; white-space: nowrap; box-shadow: 0 4px 16px rgba(0,0,0,.5); }

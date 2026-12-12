@@ -197,14 +197,26 @@ async function checkMissing() {
 }
 
 // ---------- autosave & recovery
+// Everything you do is kept in a recovery copy on this computer: about two seconds after each change,
+// whenever you switch away from or close the window, and every 15 seconds as a safety net.
+// Next time StoryPix starts it opens exactly where you left off.
 async function doAutosave(force = false) {
   if (!force && !app.autosaveDirty) return;
   app.autosaveDirty = false;
   try {
-    await api.autosave(JSON.stringify({ filePath: app.filePath, dirty: app.dirty, savedAt: Date.now(), project: app.project }));
-  } catch {}
+    await api.autosave(JSON.stringify({ filePath: app.filePath, dirty: app.dirty, savedAt: Date.now(), current: app.sel.current, project: app.project }));
+  } catch { app.autosaveDirty = true; } // couldn't write it: try again next time
 }
+let autosaveTimer = null;
+function queueAutosave() {
+  clearTimeout(autosaveTimer);
+  autosaveTimer = setTimeout(() => { if (app.playing) queueAutosave(); else doAutosave(); }, 2000);
+}
+on("dirty", () => { if (app.autosaveDirty) queueAutosave(); });
 setInterval(() => { if (!app.playing) doAutosave(); }, 15000);
+window.addEventListener("blur", () => doAutosave());
+window.addEventListener("pagehide", () => doAutosave());
+document.addEventListener("visibilitychange", () => { if (document.hidden) doAutosave(); });
 
 async function startup() {
   if (!isTauri && !window.__MOCK_BACKEND__) {
@@ -222,18 +234,15 @@ async function startup() {
     if (!raw) return;
     const a = JSON.parse(raw);
     if (!a?.project) return;
-    if (a.dirty && a.project.slides?.length) {
-      const when = new Date(a.savedAt).toLocaleString();
-      const v = await modal({
-        title: "Welcome back",
-        body: h("div", {}, h("p", {}, `StoryPix has unsaved work from ${when}: “${a.project.name}” (${a.project.slides.length} slides).`), h("p", { class: "muted" }, "Would you like to pick up where you left off?")),
-        buttons: [{ label: "Start fresh", value: false }, { label: "Recover my show", value: true, primary: true }],
-      });
-      if (v) await loadProject(a.project, a.filePath || null, true);
-      else api.clearAutosave().catch(() => {});
+    const backToSlide = () => { if (a.current && app.project.slides.some((s) => s.id === a.current)) selectSlide(a.current); };
+    if (a.dirty && (a.project.slides?.length || a.project.media?.length)) {
+      // Unsaved work (even just imported photos): bring it straight back. "New" starts a fresh show.
+      await loadProject(a.project, a.filePath || null, true);
+      backToSlide();
+      toast(a.filePath ? "Welcome back: your show is open with the changes you hadn't saved yet" : "Welcome back: your show is just as you left it", "ok", 6000);
     } else if (a.filePath) {
       const [ok] = await api.pathsExist([a.filePath], true); // the user saved this show themselves
-      if (ok) await openShow(a.filePath);
+      if (ok) { await openShow(a.filePath); backToSlide(); }
     }
   } catch (e) {
     console.warn("recovery failed", e);
@@ -254,7 +263,7 @@ document.addEventListener("keydown", (e) => {
   if (ctrl && e.key.toLowerCase() === "y") { e.preventDefault(); redo(); return; }
   if (ctrl && e.key.toLowerCase() === "d") { e.preventDefault(); duplicateSlides(selectedSlides().map((s) => s.id)); return; }
   if (e.key === " ") { e.preventDefault(); togglePlay(); return; }
-  if (e.key === "Escape") { if (app.playing) stopPlay(); else if (app.panMode) { app.panMode = false; emit("select"); } else selectItem(null); return; }
+  if (e.key === "Escape") { if (app.playing) stopPlay(); else if (app.swapPick) { app.swapPick = false; emit("select"); } else if (app.panMode) { app.panMode = false; emit("select"); } else selectItem(null); return; }
   if (e.key === "Delete" || e.key === "Backspace") {
     const s = currentSlide();
     const t = currentText();
