@@ -1,10 +1,10 @@
 // App bootstrap: top bar, file handling, shortcuts, autosave, recovery.
 import { h, toast, modal, confirmBox } from "./ui.js";
 import { netHosts } from "./state.js";
-import { app, on, emit, change, undo, redo, canUndo, canRedo, setProject, currentSlide, currentTile, currentText, selectSlide, selectedSlides, deleteSlides, duplicateSlides, selectItem, reindex } from "./state.js";
+import { app, on, emit, change, undo, redo, canUndo, canRedo, setProject, setShowFormat, currentSlide, currentTile, currentText, selectSlide, selectedSlides, deleteSlides, duplicateSlides, selectItem, reindex } from "./state.js";
 import { api, listen, isTauri } from "./backend.js";
 import { assets } from "./assets.js";
-import { defaultProject, fmtTime, computeTimeline } from "./model.js";
+import { defaultProject, fmtTime, computeTimeline, FORMATS, formatOf, formatById } from "./model.js";
 import { initLibrary, importPaths } from "./library.js";
 import { initStoryboard } from "./storyboard.js";
 import { initEditor, addTextBox, addPhotoBox } from "./editor.js";
@@ -36,9 +36,39 @@ document.getElementById("topbar").append(
   h("button", { class: "btn primary", onclick: openExport, title: "Make the video file" }, "⬇ Export video"),
   h("button", { class: "icon-btn", title: "Help & shortcuts", onclick: showHelp }, "?"));
 
+// ---------- the show's shape (landscape for TV / YouTube, tall for Shorts and Reels, …)
+const formatBtn = h("button", { class: "btn small", title: "The shape of the finished video: landscape, tall, Instagram post or square", onclick: () => changeFormat() });
+/** Let the user pick a shape. Returns the chosen format id, or null if they closed it. */
+async function pickFormat({ title, current, note }) {
+  const shape = (f) => { const k = 60 / Math.max(f.w, f.h); return h("div", { class: "format-shape" }, h("i", { style: { width: `${f.w * k}px`, height: `${f.h * k}px` } })); };
+  let closeFn;
+  const cards = FORMATS.map((f) => h("button", { class: `format-card ${f.id === current ? "on" : ""}`, onclick: () => closeFn(f.id) }, shape(f), h("b", {}, f.name), h("span", { class: "muted small" }, f.ratio), h("small", {}, f.use)));
+  return await modal({
+    title, wide: "lg",
+    body: h("div", {}, h("p", {}, "Where will people watch it?"), h("div", { class: "format-grid" }, cards), note ? h("p", { class: "muted small" }, note) : null),
+    buttons: [{ label: "Cancel", value: null }],
+    onMount: (_, close) => { closeFn = close; },
+  });
+}
+async function changeFormat() {
+  const cur = formatOf(app.project);
+  const id = await pickFormat({ title: "Video shape", current: cur.id, note: app.project.slides.length ? "Changing the shape rearranges your slides to suit it: collages pick the layout that fits best. Boxes and text you placed by hand keep their relative positions, so check those slides afterwards. Undo brings the old shape back." : null });
+  if (!id || id === cur.id) return;
+  stopPlay(false);
+  if (setShowFormat(id)) { const f = formatById(id); toast(`Now a ${f.name.toLowerCase()} (${f.ratio}) show${app.project.slides.length ? ": slides rearranged to suit" : ""}`, "ok", 4000); }
+}
+function refreshFormat() {
+  const f = formatOf(app.project);
+  formatBtn.textContent = `▭ ${f.name} ${f.ratio} ▾`;
+  document.documentElement.style.setProperty("--show-aspect", `${f.w} / ${f.h}`);
+}
+on("format", refreshFormat);
+refreshFormat();
+
 document.getElementById("stage-tools").append(
   h("button", { class: "btn small", onclick: addTextBox }, "＋ Text"),
   h("button", { class: "btn small", onclick: addPhotoBox }, "＋ Photo box"),
+  formatBtn,
   h("span", { class: "grow" }),
   h("span", { id: "slide-label", class: "muted small" }));
 
@@ -102,9 +132,14 @@ async function confirmDiscard() {
 }
 async function newShow() {
   if (!(await confirmDiscard())) return;
+  // a new show starts by choosing its shape (it can still be changed later)
+  const fid = await pickFormat({ title: "New show", current: formatOf(app.project).id });
+  if (!fid) return;
   stopPlay(false);
   resetAutoBuild();
-  setProject(defaultProject(), null);
+  const fresh = defaultProject(), f = formatById(fid);
+  fresh.settings.format = f.id; fresh.settings.width = f.w; fresh.settings.height = f.h;
+  setProject(fresh, null);
   api.clearAutosave().catch(() => {});
 }
 async function saveShow(as = false) {

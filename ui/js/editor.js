@@ -4,7 +4,7 @@ import { app, on, emit, change, currentSlide, selectItem, selectSecondTile, swap
 import { drawSlide } from "./render.js";
 import { assets } from "./assets.js";
 import { openTrim } from "./trim.js";
-import { newText, newTile, placeMedia, clamp } from "./model.js";
+import { newText, newTile, placeMedia, clamp, designAspect } from "./model.js";
 import { FONT_FALLBACK } from "./platform.js";
 
 let wrap, stage, canvas, overlay, banner, cssW = 0, cssH = 0, dpr = 1;
@@ -23,6 +23,7 @@ export function initEditor(el) {
   new ResizeObserver(layout).observe(wrap);
   on("change", () => { requestDraw(); buildOverlay(); });
   on("select", () => { requestDraw(); buildOverlay(); });
+  on("format", layout); // the show changed shape
   on("playing", () => { buildOverlay(); requestDraw(); });
   assets.onLoad(() => requestDraw());
   overlay.addEventListener("pointerdown", (e) => {
@@ -36,8 +37,9 @@ export function initEditor(el) {
 function layout() {
   const r = wrap.getBoundingClientRect();
   const maxW = Math.max(100, r.width - 24), maxH = Math.max(60, r.height - 24);
-  cssW = Math.floor(Math.min(maxW, (maxH * 16) / 9));
-  cssH = Math.floor((cssW * 9) / 16);
+  const a = designAspect(); // the show's shape: 16:9, 9:16, 4:5 or 1:1
+  cssW = Math.floor(Math.min(maxW, maxH * a));
+  cssH = Math.floor(cssW / a);
   dpr = Math.min(2, window.devicePixelRatio || 1);
   stage.style.width = `${cssW}px`;
   stage.style.height = `${cssH}px`;

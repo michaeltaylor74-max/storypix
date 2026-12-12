@@ -115,6 +115,8 @@ Save with Ctrl+S to keep a `.storypix` file.
 - Video clips: trim, mute / unmute, volume; music automatically dips under clip sound
   (and you can lower music manually per slide)
 - Auto Build with folder ordering, burst-duplicate skipping and pacing advice
+- Video shapes: landscape 16:9 (TV, projector, YouTube), tall 9:16 (Shorts, Reels, Stories, TikTok),
+  Instagram post 4:5 and square 1:1; switching shape rearranges the slides to suit
 - Swap two photos on a slide (Shift-click the second one, then Swap)
 - Undo / redo, autosave (reopens right where you left off), relink moved files when opening on another PC
 

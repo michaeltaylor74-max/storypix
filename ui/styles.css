@@ -186,7 +186,7 @@ h4.sub { margin: 12px 0 4px; font-size: 12px; }
 .media-chip img { width: 48px; height: 48px; object-fit: cover; border-radius: 4px; }
 .media-chip .name { font-weight: 600; word-break: break-all; }
 .layout-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin: 8px 0; }
-.layout-mini { position: relative; aspect-ratio: 16/9; background: var(--bg); border: 2px solid var(--line2); border-radius: 4px; cursor: pointer; }
+.layout-mini { position: relative; aspect-ratio: var(--show-aspect, 16/9); background: var(--bg); border: 2px solid var(--line2); border-radius: 4px; cursor: pointer; }
 .layout-mini:hover { border-color: #5a6375; }
 .layout-mini.on { border-color: var(--accent); }
 .layout-mini i { position: absolute; background: #4b5468; border-radius: 1px; }
@@ -206,7 +206,9 @@ h4.sub { margin: 12px 0 4px; font-size: 12px; }
 .sb-card.current { border-color: var(--accent); }
 .sb-card.playing { box-shadow: 0 0 0 2px var(--blue); }
 .sb-card.drop-into { border-color: var(--blue); background: color-mix(in srgb, var(--blue) 20%, var(--panel2)); }
-.sb-thumb canvas { width: 100%; aspect-ratio: 16/9; display: block; border-radius: 4px; background: #000; }
+/* every card keeps a 16:9 window; a tall or square show's thumbnail sits centred inside it */
+.sb-thumb { aspect-ratio: 16/9; display: flex; justify-content: center; align-items: center; background: #0b0d12; border-radius: 4px; overflow: hidden; }
+.sb-thumb canvas { max-width: 100%; max-height: 100%; aspect-ratio: var(--show-aspect, 16/9); display: block; border-radius: 4px; background: #000; }
 .sb-meta { display: flex; gap: 5px; align-items: center; padding: 3px 2px 0; font-size: 11px; color: var(--muted); }
 .sb-num { color: var(--text); font-weight: 600; }
 .warn-ic { color: var(--warn); }
@@ -325,3 +327,13 @@ h3.step span { background: var(--accent); color: var(--accent-ink); width: 22px;
 .box.swap-cand { cursor: pointer; outline: 2px dashed rgba(255,255,255,.7); }
 .box.swap-cand:hover { outline: 3px solid var(--accent); background: color-mix(in srgb, var(--accent) 15%, transparent); }
 .swap-btn { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); z-index: 5; white-space: nowrap; box-shadow: 0 4px 16px rgba(0,0,0,.5); }
+
+/* choosing the show's shape */
+.format-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 6px 0 10px; }
+.format-card { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 12px 8px; border: 2px solid var(--line2); border-radius: 8px; background: var(--panel2); color: var(--text); cursor: pointer; text-align: center; font: inherit; }
+.format-card:hover { border-color: #5a6375; }
+.format-card.on { border-color: var(--accent); }
+.format-shape { height: 64px; display: flex; align-items: center; justify-content: center; }
+.format-shape i { display: block; background: color-mix(in srgb, var(--accent) 70%, #333); border-radius: 3px; }
+.format-card b { font-size: 14px; }
+.format-card small { color: var(--muted); line-height: 1.3; }

@@ -2,7 +2,7 @@
 import { h, modal, toast, confirmBox } from "./ui.js";
 import { app, netHosts } from "./state.js";
 import { api, listen } from "./backend.js";
-import { computeTimeline, fmtTime, slideKind, musicSchedule } from "./model.js";
+import { computeTimeline, fmtTime, slideKind, musicSchedule, formatOf } from "./model.js";
 import { drawTexts } from "./render.js";
 import { IS_MAC } from "./platform.js";
 
@@ -16,12 +16,21 @@ function ensureListeners() {
   listen("export-error", (msg) => handlers?.error(msg));
 }
 
-const RES = [
-  { id: "1280x720", label: "720p HD (1280×720) — smaller file" },
-  { id: "1920x1080", label: "1080p Full HD (1920×1080) — recommended" },
-  { id: "2560x1440", label: "1440p (2560×1440)" },
-  { id: "3840x2160", label: "4K (3840×2160) — slow" },
+// Video sizes, named by the short side; the long side follows the show's shape (16:9, 9:16, 4:5, 1:1).
+const SIZES = [
+  { id: "720", label: (d) => `HD (${d}) — smaller file` },
+  { id: "1080", label: (d) => `Full HD (${d}) — recommended` },
+  { id: "1440", label: (d) => `1440p (${d})` },
+  { id: "2160", label: (d) => `4K (${d}) — slow` },
 ];
+const even = (n) => Math.round(n / 2) * 2;
+/** Pixel size of the video for a show format at a given short side. */
+export function exportSize(f, short) {
+  const k = short / Math.min(f.w, f.h);
+  return { w: even(f.w * k), h: even(f.h * k) };
+}
+// what was chosen last time; older versions stored e.g. "1920x1080"
+const lastSize = () => { const v = lsGet("ps.res", "1080"); const n = /x/.test(v) ? String(Math.min(...v.split("x").map(Number))) : v; return SIZES.some((s) => s.id === n) ? n : "1080"; };
 const QUAL = [
   { id: "good", label: "Good (faster)", crf: 21, preset: "fast" },
   { id: "high", label: "High (recommended)", crf: 18, preset: "medium" },
@@ -42,7 +51,8 @@ export async function openExport() {
   const safeName = (p.name || "slideshow").replace(/[\\/:*?"<>|]+/g, "").trim() || "slideshow";
   const pathInp = h("input", { type: "text", class: "grow", placeholder: "Choose where to save…", value: lsGet("ps.lastExport", "") ? lsGet("ps.lastExport", "").replace(/[^\\/]+$/, `${safeName}.mp4`) : "" });
   const choose = h("button", { class: "btn", onclick: async () => { const f = await api.pickSave("video", `${safeName}.mp4`); if (f) pathInp.value = /\.mp4$/i.test(f) ? f : f + ".mp4"; } }, "Choose…");
-  const res = h("select", {}, RES.map((r) => h("option", { value: r.id, selected: r.id === lsGet("ps.res", "1920x1080") }, r.label)));
+  const fmt = formatOf(p);
+  const res = h("select", {}, SIZES.map((r) => { const d = exportSize(fmt, +r.id); return h("option", { value: r.id, selected: r.id === lastSize() }, r.label(`${d.w}×${d.h}`)); }));
   const fps = h("select", {}, [25, 30, 60].map((f) => h("option", { value: f, selected: String(f) === lsGet("ps.fps", "30") }, `${f} frames/sec${f === 30 ? " (recommended)" : ""}`)));
   const qual = h("select", {}, QUAL.map((q) => h("option", { value: q.id, selected: q.id === lsGet("ps.q", "high") }, q.label)));
   // Macs: the built-in video hardware is several times faster than software encoding, especially on older Macs.
@@ -65,7 +75,8 @@ export async function openExport() {
       h("label", { class: "row" }, h("span", { class: "lbl" }, "Quality"), qual),
       enc ? h("label", { class: "row" }, h("span", { class: "lbl" }, "Speed"), enc) : null,
       h("div", { class: "kv" }, h("span", {}, "Length"), h("b", {}, fmtTime(tl.total))),
-      h("p", { class: "muted small" }, "Creates a standard MP4 (H.264 + AAC) that plays on any TV, projector, laptop or YouTube."),
+      h("div", { class: "kv" }, h("span", {}, "Shape"), h("b", {}, `${fmt.name} (${fmt.ratio})`)),
+      h("p", { class: "muted small" }, fmt.id === "landscape" ? "Creates a standard MP4 (H.264 + AAC) that plays on any TV, projector, laptop or YouTube." : `Creates a standard MP4 (H.264 + AAC), shaped for ${fmt.use}. To change the shape, close this and use the shape button above the slide.`),
       notes),
     buttons: [{ label: "Cancel", value: null }, {
       label: "Export", primary: true,
@@ -87,7 +98,7 @@ export async function openExport() {
   });
   if (!go) return;
   lsSet("ps.lastExport", go.path); lsSet("ps.res", go.res); lsSet("ps.fps", String(go.fps)); lsSet("ps.q", go.q); if (enc) lsSet("ps.enc", go.enc);
-  const [w, hgt] = go.res.split("x").map(Number);
+  const { w, h: hgt } = exportSize(fmt, +go.res);
   const q = QUAL.find((x) => x.id === go.q);
   await runExport({ path: /\.mp4$/i.test(go.path) ? go.path : go.path + ".mp4", w, h: hgt, fps: go.fps, crf: q.crf, preset: q.preset, encoder: go.enc });
 }

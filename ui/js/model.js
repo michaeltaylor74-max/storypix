@@ -4,7 +4,49 @@ import { IS_MAC } from "./platform.js";
 let _id = Date.now() % 100000;
 export const uid = (p = "x") => `${p}${(_id++).toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 
-export const W0 = 1920, H0 = 1080; // design space
+// ---------- the show's shape. Boxes and text are stored as fractions of the frame, so a show can be
+// any shape. The "design size" is the frame in pixels with its short side at 1080: margins, gaps,
+// borders and text sizes are measured in it (so they look the same weight in every shape).
+export const FORMATS = [
+  { id: "landscape", name: "Landscape", ratio: "16:9", w: 1920, h: 1080, use: "TV, projector, YouTube and Facebook videos" },
+  { id: "portrait", name: "Tall", ratio: "9:16", w: 1080, h: 1920, use: "YouTube Shorts, Instagram Reels and Stories, Facebook Reels, TikTok" },
+  { id: "feed", name: "Instagram post", ratio: "4:5", w: 1080, h: 1350, use: "Instagram and Facebook feed posts" },
+  { id: "square", name: "Square", ratio: "1:1", w: 1080, h: 1080, use: "Facebook and Instagram feed; works almost anywhere" },
+];
+export const formatById = (id) => FORMATS.find((f) => f.id === id);
+/** The format of a project (older shows have only a width and height: the closest shape is used). */
+export function formatOf(p) {
+  const st = p?.settings || {};
+  const byId = formatById(st.format);
+  if (byId) return byId;
+  const a = (st.width || 1920) / (st.height || 1080);
+  return FORMATS.reduce((best, f) => (Math.abs(Math.log(f.w / f.h / a)) < Math.abs(Math.log(best.w / best.h / a)) ? f : best), FORMATS[0]);
+}
+let DW = 1920, DH = 1080;
+/** Set the shape everything is laid out for (called whenever the open show, or its shape, changes). */
+export function setDesignSize(w, h) {
+  const k = 1080 / Math.min(w || 1920, h || 1080);
+  DW = Math.round((w || 1920) * k); DH = Math.round((h || 1080) * k);
+}
+export const designSize = () => ({ w: DW, h: DH });
+export const designAspect = () => DW / DH;
+/** Run fn as if the show had this format (used to plan slides for a shape before switching to it). */
+export function withFormat(id, fn) {
+  const f = formatById(id), w = DW, h = DH;
+  if (f) setDesignSize(f.w, f.h);
+  try { return fn(); } finally { DW = w; DH = h; }
+}
+/**
+ * Should this photo / video be shown whole (with the background around it) rather than filling the
+ * frame? Yes when its shape is far from the frame's, e.g. an upright photo in a landscape show, or a
+ * wide photo in a tall one, where filling would crop most of it away.
+ */
+export function showWhole(m, isVideo = false) {
+  if (!m || !m.width || !m.height) return false;
+  const r = m.width / m.height / (DW / DH);
+  const lim = isVideo ? 9 / 16 : 1.15 / (16 / 9); // the long-standing rule for landscape shows, made general
+  return r < lim || r > 1 / lim;
+}
 
 export const TRANSITIONS = [
   { id: "cut", label: "Cut (none)", icon: "│" },
@@ -89,20 +131,33 @@ export const LAYOUTS = [
   { id: "9left", n: 9, name: "Big corner", ...G(4, 3, [[0, 0, 2, 2], [2, 0, 1, 1], [3, 0, 1, 1], [2, 1, 1, 1], [3, 1, 1, 1], [0, 2, 1, 1], [1, 2, 1, 1], [2, 2, 1, 1], [3, 2, 1, 1]]) },
 ];
 export const layoutById = (id) => LAYOUTS.find((l) => l.id === id);
+// In a tall show every layout is turned on its side (columns become rows), so "three columns" of
+// upright boxes becomes three rows of wide ones and the boxes keep sensible shapes.
+const isTall = () => DH > DW * 1.05;
+const TALL_NAMES = {
+  "Side by side": "Top & bottom", "Top & bottom": "Side by side", "Big + small": "Big over small", "Three columns": "Three rows",
+  "Big left": "Big top", "Big right": "Big bottom", "Two over one": "Two beside one", "Four columns": "Four rows", "Big top": "Big left",
+  "Two over three": "Two beside three", "Grid 3×2": "Grid 2×3", "Grid 2×3": "Grid 3×2", "Four over three": "Four beside three", "Grid 4×2": "Grid 2×4",
+};
+/** A layout's name as it looks in the current show shape. */
+export const layoutName = (l) => (isTall() && TALL_NAMES[l.name]) || l.name;
 
 export function layoutRects(layout, opts = {}) {
   if (layout.full) return [{ x: 0, y: 0, w: 1, h: 1 }];
-  const m = opts.margin ?? layout.margin ?? 28; // px in 1920x1080 space
+  const tall = isTall();
+  const cols = tall ? layout.rows : layout.cols, rows = tall ? layout.cols : layout.rows;
+  const m = opts.margin ?? layout.margin ?? 28; // px in the design size (short side 1080)
   const g = opts.gap ?? 16;
-  const cw = (W0 - 2 * m - g * (layout.cols - 1)) / layout.cols;
-  const ch = (H0 - 2 * m - g * (layout.rows - 1)) / layout.rows;
-  return layout.cells.map(([c, r, cs, rs]) => {
+  const cw = (DW - 2 * m - g * (cols - 1)) / cols;
+  const ch = (DH - 2 * m - g * (rows - 1)) / rows;
+  return layout.cells.map((cell) => {
+    const [c, r, cs, rs] = tall ? [cell[1], cell[0], cell[3], cell[2]] : cell;
     const x = m + c * (cw + g), y = m + r * (ch + g);
     const w = cs * cw + (cs - 1) * g, h = rs * ch + (rs - 1) * g;
-    return { x: x / W0, y: y / H0, w: w / W0, h: h / H0 };
+    return { x: x / DW, y: y / DH, w: w / DW, h: h / DH };
   });
 }
-export const rectAspect = (r) => (r.w * W0) / (r.h * H0);
+export const rectAspect = (r) => (r.w * DW) / (r.h * DH);
 
 // ---------- factories
 export function newTile(rect, mediaId = null) {
@@ -143,7 +198,7 @@ export function defaultProject() {
   return {
     version: 1, name: "Untitled show",
     settings: {
-      width: 1920, height: 1080, fps: 30, endFade: 1.5, duckLevel: 0.25, autoDuck: true, musicCrossfade: 2,
+      format: "landscape", width: 1920, height: 1080, fps: 30, endFade: 1.5, duckLevel: 0.25, autoDuck: true, musicCrossfade: 2,
       musicVolume: 0.9, musicFadeOut: 3, defaultDuration: 5, defaultTransition: "crossfade", defaultTransitionDuration: 1,
     },
     media: [], slides: [], music: [],
@@ -151,7 +206,11 @@ export function defaultProject() {
 }
 export function normalizeProject(p) {
   const d = defaultProject();
-  p.settings = { ...d.settings, ...(p.settings || {}) };
+  const had = p.settings || {};
+  p.settings = { ...d.settings, ...had };
+  // the show's shape: older files have no format, so work it out from their width and height
+  const f = formatById(had.format) || formatOf({ settings: { width: had.width, height: had.height } });
+  p.settings.format = f.id; p.settings.width = f.w; p.settings.height = f.h;
   p.media ||= []; p.slides ||= []; p.music ||= [];
   for (const s of p.slides) {
     const n = newSlide("full");

@@ -4,7 +4,7 @@ import { h, modal, toast } from "./ui.js";
 import { app, change } from "./state.js";
 import { assets } from "./assets.js";
 import { drawGraded } from "./render.js";
-import { coverScale, placeAt, clamp, easeSine, W0, H0 } from "./model.js";
+import { coverScale, placeAt, clamp, easeSine, designSize } from "./model.js";
 
 const MAXZ = 6;
 
@@ -15,7 +15,8 @@ export async function openZoomSpot(slide, tile) {
   const img = (m.kind === "video" && (await assets.videoStillAsync(m, tile.trimStart))) || (await loadImage(m));
   if (!img) return toast("The preview of this photo isn't ready yet — try again in a moment.", "warn");
   const iw = img.naturalWidth || img.width, ih = img.naturalHeight || img.height;
-  const tw = tile.rect.w * W0, th = tile.rect.h * H0; // box shape (only the ratio matters)
+  const ds = designSize();
+  const tw = tile.rect.w * ds.w, th = tile.rect.h * ds.h; // box shape (only the ratio matters)
   const c = coverScale(tile, tw, th, iw, ih);
   // size of the visible window as a fraction of the image, at zoom z
   const win = (z) => ({ w: Math.min(1, tw / (c * z * iw)), h: Math.min(1, th / (c * z * ih)) });

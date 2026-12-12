@@ -159,7 +159,8 @@ pub fn render_slide(
     h: u32,
 ) -> Pixmap {
     let mut pm = (*assets.background).clone();
-    let k = h as f64 / 1080.0;
+    // sizes are in "short side = 1080" pixels, whatever the show's shape (same as the preview)
+    let k = w.min(h) as f64 / 1080.0;
     let p = if slide.duration > 0.0 { (lt / slide.duration).clamp(0.0, 1.0) } else { 0.0 };
     let st = &slide.style;
     for (i, tile) in slide.tiles.iter().enumerate() {

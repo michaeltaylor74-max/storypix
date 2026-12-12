@@ -1,8 +1,8 @@
 // ✨ Auto Build wizard: turns a folder (with optional sub-folders) into a full show.
 import { h, modal, toast, confirmBox, slider } from "./ui.js";
-import { app, change, addMediaItems, applyStylePreset, emit } from "./state.js";
+import { app, change, addMediaItems, applyStylePreset, applyFormat, emit } from "./state.js";
 import { api } from "./backend.js";
-import { uid, newSlide, newTitleSlide, layoutById, fmtTime, TRANSITION_SETS, STYLE_PRESETS, computeTimeline } from "./model.js";
+import { uid, newSlide, newTitleSlide, layoutById, fmtTime, TRANSITION_SETS, STYLE_PRESETS, computeTimeline, FORMATS, formatOf, withFormat, showWhole } from "./model.js";
 import { bestLayout } from "./layoutfit.js";
 import { fitShowTo } from "./music.js";
 import { key } from "./platform.js";
@@ -36,6 +36,7 @@ function initState() {
 
 export async function openAutoBuild() {
   if (!W) W = initState();
+  W.format = formatOf(app.project).id; // start from the open show's shape
   if (!W.songs.length) W.songs = app.project.music.map((t) => app.mediaById.get(t.mediaId)).filter(Boolean);
   const left = h("div", { class: "ab-left" });
   const right = h("div", { class: "ab-right" });
@@ -129,7 +130,9 @@ function musicTotal() {
 }
 
 // ---------------- the planner
-function plan() {
+/** Plan the show for the shape chosen in the wizard (which may differ from the open show's until it is built). */
+function plan() { return withFormat(W.format, planSlides); }
+function planSlides() {
   const sections = gatherSections();
   const rng = mulberry32(W.seed);
   const d = W.secPerSlide, tr = TR_LEN[W.transitions], titleDur = 4;
@@ -238,7 +241,7 @@ function plan() {
         s = newSlide("full", defaults);
         const t = s.tiles[0];
         t.mediaId = v.id;
-        t.fit = v.width < v.height ? "fit" : "fill";
+        t.fit = showWhole(v, true) ? "fit" : "fill";
         t.muted = !W.videoSound;
         t.trimStart = 0;
         t.trimEnd = v.duration > W.maxClip ? W.maxClip : null;
@@ -251,7 +254,7 @@ function plan() {
         s.tiles.forEach((t, i) => {
           const pm = u.photos[order[i]];
           t.mediaId = pm.id;
-          if (u.photos.length === 1 && pm.width < pm.height * 1.15) t.fit = "fit";
+          if (u.photos.length === 1 && showWhole(pm)) t.fit = "fit";
           if (W.kenBurns) {
             if (u.photos.length === 1) {
               const opts = t.fit === "fit" ? ["zoomIn", "zoomOut"] : ["zoomIn", "zoomOut", "panLeft", "panRight", "zoomIn"];
@@ -328,6 +331,9 @@ function renderLeft(el, rr) {
   if (!W.songs.length) songs.append(h("p", { class: "muted small" }, "No songs yet."));
 
   el.replaceChildren(...[
+    h("div", { class: "row" }, h("span", { class: "lbl" }, "Video shape"),
+      h("select", { class: "grow", title: "Where will people watch it? Choose this first: the slides are arranged to suit the shape.", onchange: (e) => set("format", e.target.value) },
+        FORMATS.map((f) => h("option", { value: f.id, selected: f.id === W.format }, `${f.name} (${f.ratio}) — ${f.use}`)))),
     h("h3", { class: "step" }, h("span", {}, "1"), "Photos & videos"),
     h("div", { class: "row wrap" },
       radio("source", "folder", "From a folder", null),
@@ -442,6 +448,7 @@ async function commit() {
   for (const s of p.slides) for (const t of s.tiles) if (t.mediaId) t.mediaId = remap.get(t.mediaId) || t.mediaId;
   const songs = await addMediaItems(W.songs.map(({ id, ...r }) => r));
   change((proj) => {
+    if (W.format !== formatOf(proj).id) applyFormat(proj, W.format); // (slides being kept are rearranged to suit)
     if (W.mode === "replace") proj.slides = p.slides;
     else proj.slides.push(...p.slides);
     if (songs.length) proj.music = songs.map((m) => ({ id: uid("a"), mediaId: m.id, trimStart: 0, trimEnd: null, volume: 1 }));

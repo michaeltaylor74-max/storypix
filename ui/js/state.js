@@ -1,5 +1,5 @@
 // Global app state, undo/redo, selection and common project operations.
-import { defaultProject, normalizeProject, uid, layoutById, layoutRects, newTile, newSlide, STYLE_PRESETS } from "./model.js";
+import { defaultProject, normalizeProject, uid, layoutById, layoutRects, newTile, newSlide, STYLE_PRESETS, setDesignSize, formatById, showWhole } from "./model.js";
 import { api } from "./backend.js";
 import { assets } from "./assets.js";
 import { bestLayout } from "./layoutfit.js";
@@ -50,6 +50,7 @@ export function markDirty() {
 export function change(fn, { undo = true } = {}) {
   if (undo) snapshot();
   fn(app.project);
+  syncDesign();
   reindex();
   markDirty();
   fixSelection();
@@ -61,16 +62,70 @@ export function gestureUpdate() { markDirty(); emit("change", { light: true }); 
 /** keepProps: finish the step without rebuilding the settings panel (so an open colour picker stays open). */
 export function endGesture({ keepProps = false } = {}) { if (gestureOpen) { gestureOpen = false; emit("change", keepProps ? { keepProps: true } : undefined); } }
 
+// ---------- the show's shape (landscape, tall, …)
+let designKey = "";
+/** Lay everything out for the open show's shape; tells the screen ("format") when the shape changed. */
+function syncDesign() {
+  const st = app.project.settings;
+  setDesignSize(st.width, st.height);
+  const key = `${st.width}x${st.height}`;
+  if (key !== designKey) { designKey = key; emit("format"); }
+}
+// Is this slide still in its layout's standard arrangement (not rearranged by hand)? Checked by box centres.
+function inStandardLayout(s) {
+  const layout = layoutById(s.layoutId);
+  if (!layout || layout.n !== s.tiles.length) return false;
+  const rects = layoutRects(layout);
+  return s.tiles.every((t, i) => Math.abs(t.rect.x + t.rect.w / 2 - (rects[i].x + rects[i].w / 2)) < 0.012 && Math.abs(t.rect.y + t.rect.h / 2 - (rects[i].y + rects[i].h / 2)) < 0.012);
+}
+// Re-fit a standard slide to the (new) shape: pick the layout whose boxes best suit its photos.
+function reflowSlide(s) {
+  let layout = layoutById(s.layoutId), tiles = s.tiles;
+  const medias = tiles.map((t) => t.mediaId && app.mediaById.get(t.mediaId));
+  if (tiles.length > 1 && medias.every(Boolean)) {
+    const best = bestLayout(medias, null, () => 0.5);
+    layout = best.layout; tiles = best.order.map((i) => s.tiles[i]);
+  }
+  const rects = layoutRects(layout);
+  const shrink = tiles.length > 1 && STYLE_PRESETS[s.stylePreset]?.tilt ? 0.9 : 1; // tilted "polaroid" boxes sit a little smaller
+  s.tiles = tiles.map((t, i) => {
+    const r = rects[i], cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+    return { ...t, rect: { x: cx - (r.w * shrink) / 2, y: cy - (r.h * shrink) / 2, w: r.w * shrink, h: r.h * shrink } };
+  });
+  s.layoutId = layout.id;
+  if (s.tiles.length === 1 && !layout.margin) {
+    const t = s.tiles[0], m = medias[0];
+    if (m) t.fit = showWhole(m, m.kind === "video") ? "fit" : t.fit === "stretch" ? "stretch" : "fill";
+  }
+}
+/** (Inside a change) give the show a new shape and rearrange its slides to suit. Hand-placed boxes and text keep their relative positions. */
+export function applyFormat(p, id) {
+  const f = formatById(id);
+  if (!f) return;
+  const standard = p.slides.filter(inStandardLayout); // judged in the old shape
+  p.settings.format = f.id; p.settings.width = f.w; p.settings.height = f.h;
+  setDesignSize(f.w, f.h);
+  for (const s of standard) reflowSlide(s);
+}
+/** Change the show's shape (landscape, tall, …). One undo step. */
+export function setShowFormat(id) {
+  if (!formatById(id) || app.project.settings.format === id) return false;
+  change((p) => applyFormat(p, id));
+  return true;
+}
+
 export function undo() {
   if (!undoStack.length) return;
   redoStack.push(JSON.stringify(app.project));
   app.project = JSON.parse(undoStack.pop());
+  syncDesign();
   reindex(); markDirty(); fixSelection(); emit("change");
 }
 export function redo() {
   if (!redoStack.length) return;
   undoStack.push(JSON.stringify(app.project));
   app.project = JSON.parse(redoStack.pop());
+  syncDesign();
   reindex(); markDirty(); fixSelection(); emit("change");
 }
 export const canUndo = () => undoStack.length > 0;
@@ -80,6 +135,7 @@ export function setProject(p, filePath = null) {
   app.project = normalizeProject(p);
   app.filePath = filePath;
   undoStack.length = 0; redoStack.length = 0;
+  syncDesign();
   reindex();
   // Never trust preview paths stored in a show file; they are regenerated from the cache.
   for (const m of app.project.media) { m.thumb = null; m.proxy = null; delete m.missing; delete m.error; }
@@ -234,7 +290,7 @@ export function applyLayout(slide, layoutId) {
   slide.layoutId = layoutId;
   if (rects.length === 1 && tiles[0].mediaId) {
     const m = app.mediaById.get(tiles[0].mediaId);
-    if (m && m.width < m.height * 1.15 && !layout.margin) tiles[0].fit = "fit";
+    if (m && showWhole(m) && !layout.margin) tiles[0].fit = "fit";
   }
   if (slide.stylePreset) applyStylePreset(slide, slide.stylePreset);
   return Math.max(0, withMedia.length - rects.length);
@@ -249,7 +305,7 @@ export function slideForMedia(mediaIds, opts = {}) {
     const s = newSlide("full", d);
     const t = s.tiles[0];
     t.mediaId = m.id;
-    t.fit = m.width < m.height ? "fit" : "fill";
+    t.fit = showWhole(m, true) ? "fit" : "fill";
     t.muted = opts.muted ?? false;
     const maxClip = opts.maxClip ?? 9999;
     t.trimEnd = m.duration > maxClip ? maxClip : null;
@@ -261,7 +317,7 @@ export function slideForMedia(mediaIds, opts = {}) {
   s.tiles.forEach((t, i) => {
     const m = medias[order[i]];
     t.mediaId = m.id;
-    if (medias.length === 1 && m.width < m.height * 1.15) t.fit = "fit";
+    if (medias.length === 1 && showWhole(m)) t.fit = "fit";
     if (m.kind === "video") t.muted = true;
   });
   if (medias.length > 1) s.duration = Math.round(d.duration * (1 + 0.12 * (medias.length - 1)) * 10) / 10;

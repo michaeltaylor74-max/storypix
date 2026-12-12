@@ -175,7 +175,7 @@ export function drawBackground(ctx, slide, W, H, mode, mediaById) {
  * mode: "edit" (static, placeholders), "thumb" (static, small), "play" (animated, live video)
  */
 export function drawSlide(ctx, project, slide, lt, W, H, mode, mediaById, videoFor) {
-  const k = H / 1080;
+  const k = Math.min(W, H) / 1080; // sizes are in "short side = 1080" pixels, whatever the show's shape
   ctx.save();
   drawBackground(ctx, slide, W, H, mode, mediaById);
   const animated = mode === "play";
@@ -278,7 +278,7 @@ export function textFont(t, k) {
 }
 
 export function drawTexts(ctx, texts, W, H, alpha = 1, dy = 0) {
-  const k = H / 1080;
+  const k = Math.min(W, H) / 1080; // sizes are in "short side = 1080" pixels, whatever the show's shape
   ctx.save();
   ctx.globalAlpha = alpha;
   ctx.translate(0, dy);

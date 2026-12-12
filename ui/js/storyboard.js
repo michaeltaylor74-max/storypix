@@ -4,7 +4,7 @@ import { app, on, emit, change, selectSlide, selectedSlides, insertSlides, delet
 import { drawSlide } from "./render.js";
 import { assets } from "./assets.js";
 import { openTrim } from "./trim.js";
-import { TRANSITIONS, newSlide, newTitleSlide, computeTimeline, fmtTime, slideKind, TRANSITION_SETS, LAYOUTS } from "./model.js";
+import { TRANSITIONS, newSlide, newTitleSlide, computeTimeline, fmtTime, slideKind, TRANSITION_SETS, LAYOUTS, designAspect } from "./model.js";
 
 let root, strip, cardW = 168;
 const thumbs = new Map(); // slide id -> {sig, canvas, incomplete}
@@ -21,18 +21,20 @@ export function initStoryboard(el) {
 function transIcon(kind) { return TRANSITIONS.find((t) => t.id === kind)?.icon || "◐"; }
 
 function thumbFor(slide) {
-  const sig = JSON.stringify(slide);
+  // the thumbnail has the show's shape, 192 px on its long side
+  const a = designAspect();
+  const tw = a >= 1 ? 192 : Math.round(192 * a), th = a >= 1 ? Math.round(192 / a) : 192;
+  const sig = `${tw}x${th}|${JSON.stringify(slide)}`;
   let t = thumbs.get(slide.id);
   if (t && t.sig === sig && !t.incomplete) return t.canvas;
   if (!t) {
-    const c = document.createElement("canvas");
-    c.width = 192; c.height = 108;
-    t = { canvas: c };
+    t = { canvas: document.createElement("canvas") };
     thumbs.set(slide.id, t);
   }
+  if (t.canvas.width !== tw || t.canvas.height !== th) { t.canvas.width = tw; t.canvas.height = th; }
   t.sig = sig;
   const ctx = t.canvas.getContext("2d");
-  drawSlide(ctx, app.project, slide, 0, 192, 108, "thumb", app.mediaById);
+  drawSlide(ctx, app.project, slide, 0, tw, th, "thumb", app.mediaById);
   t.incomplete = slide.tiles.some((tl) => { const m = tl.mediaId && app.mediaById.get(tl.mediaId); return m && !assets.image(m, "thumb"); })
     || (slide.background.kind === "blur" && false);
   return t.canvas;

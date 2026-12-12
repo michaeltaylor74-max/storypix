@@ -1,7 +1,7 @@
 // Right panel: settings for the selected text box, photo box and slide.
 import { h, toast, slider, select, field, confirmBox } from "./ui.js";
 import { app, on, change, currentSlide, currentTile, currentText, selectedSlides, selectItem, swapTiles, beginGesture, gestureUpdate, endGesture, applyLayout, applyStylePreset, emit } from "./state.js";
-import { fontLabel, TRANSITIONS, MOTIONS, FONTS, LAYOUTS, STYLE_PRESETS, layoutRects, fmtTime, slideKind, newText, GRADE_LOOKS, GRADE_PRESETS, emptyGrade, isGraded } from "./model.js";
+import { fontLabel, TRANSITIONS, MOTIONS, FONTS, LAYOUTS, STYLE_PRESETS, layoutRects, layoutName, fmtTime, slideKind, newText, GRADE_LOOKS, GRADE_PRESETS, emptyGrade, isGraded } from "./model.js";
 import { bestLayout } from "./layoutfit.js";
 import { addTextBox, addPhotoBox } from "./editor.js";
 import { fileSrc } from "./backend.js";
@@ -200,7 +200,7 @@ function slidePanel(s) {
     const n = layoutCount ?? Math.max(1, s.tiles.length);
     const counts = h("div", { class: "seg counts" }, [1, 2, 3, 4, 5, 6, 7, 8, 9].map((c) => h("button", { class: c === n ? "on" : "", onclick: () => { layoutCount = c; render(); } }, c)));
     const grid = h("div", { class: "layout-grid" }, LAYOUTS.filter((l) => l.n === n).map((l) => {
-      const mini = h("div", { class: `layout-mini ${s.layoutId === l.id ? "on" : ""}`, title: l.name, onclick: () => {
+      const mini = h("div", { class: `layout-mini ${s.layoutId === l.id ? "on" : ""}`, title: layoutName(l), onclick: () => {
         let dropped = 0;
         change(() => { dropped = applyLayout(s, l.id); });
         if (dropped) toast(`${dropped} photo(s) didn't fit and were removed from this slide`, "warn");
