@@ -19,6 +19,8 @@ const TR_LEN = { gentle: 1.2, mixed: 1.0, energetic: 0.7 };
 const TITLE_COLORS = [["#1d2b53", "#7e2553"], ["#0f3d3e", "#1b6b5f"], ["#3b1f5e", "#b0306a"], ["#16324f", "#2a6f97"], ["#4a1c1c", "#a8461f"], ["#1f2d1f", "#567d46"]];
 
 let W = null; // wizard state survives between openings in one session
+const lsGet = (k, d) => { try { return localStorage.getItem(k) ?? d; } catch { return d; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
 
 function initState() {
   const year = new Date().getFullYear();
@@ -28,6 +30,7 @@ function initState() {
     lengthMode: "music", customMin: 5,
     secPerSlide: 4.5, mix: "balanced", maxClip: 10, videoSound: false,
     transitions: "mixed", kenBurns: true, style: "frame", skipDupes: true,
+    photoFit: app.project.settings.photoFit === "whole" || lsGet("ps.abFit", "auto") === "whole" ? "whole" : "auto",
     order: "date", sectionTitles: true,
     openTitle: `Our Year ${year}`, openSub: "", closeTitle: "Thanks for an amazing year!",
     overflow: "pick", underflow: "longer", mode: "replace", seed: 12345,
@@ -37,6 +40,7 @@ function initState() {
 export async function openAutoBuild() {
   if (!W) W = initState();
   W.format = formatOf(app.project).id; // start from the open show's shape
+  if (app.project.settings.photoFit === "whole") W.photoFit = "whole";
   if (!W.songs.length) W.songs = app.project.music.map((t) => app.mediaById.get(t.mediaId)).filter(Boolean);
   const left = h("div", { class: "ab-left" });
   const right = h("div", { class: "ab-right" });
@@ -138,6 +142,7 @@ function planSlides() {
   const d = W.secPerSlide, tr = TR_LEN[W.transitions], titleDur = 4;
   const mix = MIX[W.mix];
   const multi = sections.length > 1;
+  const whole = W.photoFit === "whole";
   const P = sections.reduce((a, s) => a + s.items.filter((m) => m.kind === "image").length, 0);
   const vids = sections.flatMap((s) => s.items.filter((m) => m.kind === "video"));
   const clip = (v) => Math.max(1, Math.min(v.duration || 1, W.maxClip));
@@ -241,7 +246,7 @@ function planSlides() {
         s = newSlide("full", defaults);
         const t = s.tiles[0];
         t.mediaId = v.id;
-        t.fit = showWhole(v, true) ? "fit" : "fill";
+        t.fit = whole || showWhole(v, true) ? "fit" : "fill";
         t.muted = !W.videoSound;
         t.trimStart = 0;
         t.trimEnd = v.duration > W.maxClip ? W.maxClip : null;
@@ -254,15 +259,15 @@ function planSlides() {
         s.tiles.forEach((t, i) => {
           const pm = u.photos[order[i]];
           t.mediaId = pm.id;
-          if (u.photos.length === 1 && showWhole(pm)) t.fit = "fit";
+          if (whole || (u.photos.length === 1 && showWhole(pm))) t.fit = "fit";
           if (W.kenBurns) {
             if (u.photos.length === 1) {
               const opts = t.fit === "fit" ? ["zoomIn", "zoomOut"] : ["zoomIn", "zoomOut", "panLeft", "panRight", "zoomIn"];
               t.motion = opts[Math.floor(rng() * opts.length)];
-              t.motionAmount = Math.round((0.12 + rng() * 0.08) * 100) / 100;
+              t.motionAmount = Math.round((whole ? 0.05 + rng() * 0.04 : 0.12 + rng() * 0.08) * 100) / 100; // whole photos only drift a little
             } else {
               t.motion = i % 2 ? "zoomOut" : "zoomIn";
-              t.motionAmount = 0.08;
+              t.motionAmount = whole ? 0.05 : 0.08;
             }
           }
         });
@@ -373,7 +378,11 @@ function renderLeft(el, rr) {
         [["gentle", "Gentle — crossfades"], ["mixed", "Mixed — fades, pushes, wipes"], ["energetic", "Energetic — fast & varied"]].map(([v, l]) => h("option", { value: v, selected: W.transitions === v }, l)))),
     h("div", { class: "row" }, h("span", { class: "lbl" }, "Collage frames"),
       h("select", { onchange: (e) => set("style", e.target.value) }, Object.entries(STYLE_PRESETS).map(([k, v]) => h("option", { value: k, selected: W.style === k }, v.label)))),
+    h("div", { class: "row" }, h("span", { class: "lbl" }, "Photos"),
+      h("select", { title: "Most photos are a different shape from the video. Fill the frame trims their edges; Show whole photos keeps all of every photo.", onchange: (e) => set("photoFit", e.target.value) },
+        [["auto", "Fill the frame (edges may be trimmed)"], ["whole", "Show whole photos (nothing trimmed)"]].map(([v, l]) => h("option", { value: v, selected: W.photoFit === v }, l)))),
     h("label", { class: "row check" }, h("input", { type: "checkbox", checked: W.kenBurns, onchange: (e) => set("kenBurns", e.target.checked) }), "Slow pan & zoom on photos (Ken Burns effect)"),
+    W.photoFit === "whole" && W.kenBurns ? h("p", { class: "muted small" }, "Whole photos zoom only slightly, so the very edges can leave the frame for a moment. Untick pan & zoom to keep every edge on screen the whole time.") : null,
 
     h("h3", { class: "step" }, h("span", {}, "4"), "Titles"),
     h("div", { class: "row" }, h("span", { class: "lbl" }, "Opening title"), h("input", { type: "text", class: "grow", value: W.openTitle, placeholder: "(none)", onchange: (e) => set("openTitle", e.target.value) })),
@@ -448,6 +457,7 @@ async function commit() {
   for (const s of p.slides) for (const t of s.tiles) if (t.mediaId) t.mediaId = remap.get(t.mediaId) || t.mediaId;
   const songs = await addMediaItems(W.songs.map(({ id, ...r }) => r));
   change((proj) => {
+    if (W.mode === "replace" || W.photoFit === "whole") proj.settings.photoFit = W.photoFit; // photos added later follow the same choice
     if (W.format !== formatOf(proj).id) applyFormat(proj, W.format); // (slides being kept are rearranged to suit)
     if (W.mode === "replace") proj.slides = p.slides;
     else proj.slides.push(...p.slides);
@@ -455,6 +465,7 @@ async function commit() {
     if (W.openTitle && proj.name === "Untitled show") proj.name = W.openTitle;
   });
   W.libGroups = null;
+  lsSet("ps.abFit", W.photoFit);
   const first = p.slides[0];
   app.sel.slides = new Set([first.id]); app.sel.current = first.id; app.sel.tile = app.sel.tile2 = app.sel.text = null;
   emit("select");

@@ -1,6 +1,6 @@
 // Centre stage: draws the current slide and lets you move / resize / rotate boxes.
 import { h, toast } from "./ui.js";
-import { app, on, emit, change, currentSlide, selectItem, selectSecondTile, swapTiles, beginGesture, gestureUpdate, endGesture, insertSlides, slideForMedia } from "./state.js";
+import { app, on, emit, change, currentSlide, selectItem, selectSecondTile, swapTiles, beginGesture, gestureUpdate, endGesture, insertSlides, slideForMedia, fitNewMedia } from "./state.js";
 import { drawSlide } from "./render.js";
 import { assets } from "./assets.js";
 import { openTrim } from "./trim.js";
@@ -280,11 +280,12 @@ function setupDrop() {
           target.mediaId = ids.shift();
           target.focusX = target.focusY = 0.5;
           target.zoom = 1;
+          fitNewMedia(target);
           target.trimStart = 0; target.trimEnd = null;
           target.muted = m?.kind === "video" ? s.tiles.length > 1 : true;
           if (m?.kind === "video" && s.tiles.length === 1) s.duration = Math.max(1, Math.round(m.duration * 10) / 10);
         }
-        for (const t of s.tiles) if (!t.mediaId && ids.length) t.mediaId = ids.shift();
+        for (const t of s.tiles) if (!t.mediaId && ids.length) { t.mediaId = ids.shift(); fitNewMedia(t); }
         let added = 0;
         while (ids.length && s.tiles.length < 9) {
           const t = newTile({ x: 0.33 + added * 0.03, y: 0.3 + added * 0.03, w: 0.34, h: 0.4 }, ids.shift());

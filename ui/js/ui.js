@@ -7,6 +7,7 @@ export function h(tag, attrs = {}, ...kids) {
     if (k === "class") el.className = v;
     else if (k === "style" && typeof v === "object") { for (const [sk, sv] of Object.entries(v)) { if (sk.startsWith("--")) el.style.setProperty(sk, sv); else el.style[sk] = sv; } }
     else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2).toLowerCase(), v);
+    else if (k === "value" && tag === "textarea") el.value = v; // a textarea ignores a value attribute
     else if (k in el && typeof v !== "string") el[k] = v;
     else el.setAttribute(k, v === true ? "" : v);
   }

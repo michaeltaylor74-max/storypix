@@ -118,6 +118,8 @@ Save with Ctrl+S to keep a `.storypix` file.
 - Video shapes: landscape 16:9 (TV, projector, YouTube), tall 9:16 (Shorts, Reels, Stories, TikTok),
   Instagram post 4:5 and square 1:1; switching shape rearranges the slides to suit
 - Swap two photos on a slide (Shift-click the second one, then Swap)
+- Fill the frame or show the whole photo: per photo, for every photo at once ("Use for every photo"),
+  or chosen up front in Auto Build
 - Undo / redo, autosave (reopens right where you left off), relink moved files when opening on another PC
 
 \* HEIC decoding depends on the bundled ffmpeg build.

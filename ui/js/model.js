@@ -200,6 +200,7 @@ export function defaultProject() {
     settings: {
       format: "landscape", width: 1920, height: 1080, fps: 30, endFade: 1.5, duckLevel: 0.25, autoDuck: true, musicCrossfade: 2,
       musicVolume: 0.9, musicFadeOut: 3, defaultDuration: 5, defaultTransition: "crossfade", defaultTransitionDuration: 1,
+      photoFit: "auto", // "auto": fill the frame unless the photo's shape is far from it; "whole": never trim a photo
     },
     media: [], slides: [], music: [],
   };
@@ -211,6 +212,7 @@ export function normalizeProject(p) {
   // the show's shape: older files have no format, so work it out from their width and height
   const f = formatById(had.format) || formatOf({ settings: { width: had.width, height: had.height } });
   p.settings.format = f.id; p.settings.width = f.w; p.settings.height = f.h;
+  if (p.settings.photoFit !== "whole") p.settings.photoFit = "auto";
   p.media ||= []; p.slides ||= []; p.music ||= [];
   for (const s of p.slides) {
     const n = newSlide("full");

@@ -78,6 +78,27 @@ function inStandardLayout(s) {
   const rects = layoutRects(layout);
   return s.tiles.every((t, i) => Math.abs(t.rect.x + t.rect.w / 2 - (rects[i].x + rects[i].w / 2)) < 0.012 && Math.abs(t.rect.y + t.rect.h / 2 - (rects[i].y + rects[i].h / 2)) < 0.012);
 }
+/** Is the show set to always show photos whole (never trim them to fill a box)? */
+export const wholeMode = () => app.project.settings.photoFit === "whole";
+/** (Inside a change) a photo or video has just been put into this box: show it whole if the show is set that way. */
+export function fitNewMedia(t) { if (wholeMode() && t.fit !== "stretch") { t.fit = "fit"; t.focusX = t.focusY = 0.5; t.zoom = 1; } }
+/**
+ * (Inside a change) show every photo and video in the show whole ("fit") or filling its box ("fill"),
+ * and remember the choice for photos added later. Stretched photos are left alone. Returns how many changed.
+ */
+export function setFitEverywhere(p, fit) {
+  let n = 0;
+  for (const s of p.slides) for (const t of s.tiles) {
+    if (!t.mediaId || t.fit === "stretch" || t.fit === fit) continue;
+    t.fit = fit; n++;
+    if (fit === "fit") {
+      t.focusX = t.focusY = 0.5; t.zoom = 1;
+      if (/^pan/.test(t.motion)) t.motion = "zoomIn"; // a pan only works on a photo that overfills its box
+    }
+  }
+  p.settings.photoFit = fit === "fit" ? "whole" : "auto";
+  return n;
+}
 // Re-fit a standard slide to the (new) shape: pick the layout whose boxes best suit its photos.
 function reflowSlide(s) {
   let layout = layoutById(s.layoutId), tiles = s.tiles;
@@ -95,7 +116,7 @@ function reflowSlide(s) {
   s.layoutId = layout.id;
   if (s.tiles.length === 1 && !layout.margin) {
     const t = s.tiles[0], m = medias[0];
-    if (m) t.fit = showWhole(m, m.kind === "video") ? "fit" : t.fit === "stretch" ? "stretch" : "fill";
+    if (m) t.fit = t.fit === "stretch" ? "stretch" : wholeMode() || showWhole(m, m.kind === "video") ? "fit" : "fill";
   }
 }
 /** (Inside a change) give the show a new shape and rearrange its slides to suit. Hand-placed boxes and text keep their relative positions. */
@@ -283,7 +304,7 @@ export function applyLayout(slide, layoutId) {
   const withMedia = old.filter((t) => t.mediaId);
   const tiles = rects.map((r, i) => {
     const src = withMedia[i];
-    if (src) return { ...src, rect: r, rotation: 0, fit: rects.length === 1 ? src.fit : "fill" };
+    if (src) return { ...src, rect: r, rotation: 0, fit: rects.length === 1 || (wholeMode() && src.fit === "fit") ? src.fit : "fill" };
     return newTile(r);
   });
   slide.tiles = tiles;
@@ -305,7 +326,7 @@ export function slideForMedia(mediaIds, opts = {}) {
     const s = newSlide("full", d);
     const t = s.tiles[0];
     t.mediaId = m.id;
-    t.fit = showWhole(m, true) ? "fit" : "fill";
+    t.fit = wholeMode() || showWhole(m, true) ? "fit" : "fill";
     t.muted = opts.muted ?? false;
     const maxClip = opts.maxClip ?? 9999;
     t.trimEnd = m.duration > maxClip ? maxClip : null;
@@ -317,7 +338,7 @@ export function slideForMedia(mediaIds, opts = {}) {
   s.tiles.forEach((t, i) => {
     const m = medias[order[i]];
     t.mediaId = m.id;
-    if (medias.length === 1 && showWhole(m)) t.fit = "fit";
+    if (wholeMode() || (medias.length === 1 && showWhole(m))) t.fit = "fit";
     if (m.kind === "video") t.muted = true;
   });
   if (medias.length > 1) s.duration = Math.round(d.duration * (1 + 0.12 * (medias.length - 1)) * 10) / 10;

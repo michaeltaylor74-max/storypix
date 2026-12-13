@@ -1,6 +1,6 @@
 // Bottom storyboard: slide strip with thumbnails, transitions, reordering, drops.
 import { h, beginDrag, contextMenu, toast, modal } from "./ui.js";
-import { app, on, emit, change, selectSlide, selectedSlides, insertSlides, deleteSlides, duplicateSlides, slideForMedia, slideDefaults, applyLayout } from "./state.js";
+import { app, on, emit, change, selectSlide, selectedSlides, insertSlides, deleteSlides, duplicateSlides, slideForMedia, slideDefaults, applyLayout, fitNewMedia } from "./state.js";
 import { drawSlide } from "./render.js";
 import { assets } from "./assets.js";
 import { openTrim } from "./trim.js";
@@ -193,7 +193,7 @@ function render() {
         const existing = slide.tiles.filter((t) => t.mediaId).map((t) => t.mediaId);
         const empties = slide.tiles.filter((t) => !t.mediaId);
         change(() => {
-          if (empties.length >= pl.ids.length) pl.ids.forEach((id, j) => { empties[j].mediaId = id; });
+          if (empties.length >= pl.ids.length) pl.ids.forEach((id, j) => { empties[j].mediaId = id; fitNewMedia(empties[j]); });
           else {
             const all = [...existing, ...pl.ids].slice(0, 9);
             const ns = slideForMedia(all);

@@ -1,6 +1,6 @@
 // Right panel: settings for the selected text box, photo box and slide.
 import { h, toast, slider, select, field, confirmBox } from "./ui.js";
-import { app, on, change, currentSlide, currentTile, currentText, selectedSlides, selectItem, swapTiles, beginGesture, gestureUpdate, endGesture, applyLayout, applyStylePreset, emit } from "./state.js";
+import { app, on, change, currentSlide, currentTile, currentText, selectedSlides, selectItem, swapTiles, beginGesture, gestureUpdate, endGesture, applyLayout, applyStylePreset, emit, setFitEverywhere, fitNewMedia } from "./state.js";
 import { fontLabel, TRANSITIONS, MOTIONS, FONTS, LAYOUTS, STYLE_PRESETS, layoutRects, layoutName, fmtTime, slideKind, newText, GRADE_LOOKS, GRADE_PRESETS, emptyGrade, isGraded } from "./model.js";
 import { bestLayout } from "./layoutfit.js";
 import { addTextBox, addPhotoBox } from "./editor.js";
@@ -87,7 +87,7 @@ function tilePanel(s, t) {
     kids.push(h("div", { class: "media-chip" }, tp ? h("img", { src: fileSrc(tp) }) : null, h("div", {}, h("div", { class: "name" }, m.name), h("div", { class: "muted small" }, `${m.width}×${m.height}${isVideo ? ` · ${fmtTime(m.duration, true)}` : ""}`))));
   } else kids.push(h("p", { class: "muted" }, "Empty box — drag a photo or video onto it, or select one in the library and press Fill."));
   kids.push(h("div", { class: "btn-row" },
-    h("button", { class: "btn small", disabled: !app.libSel.size, title: "Use the photo selected in the library", onclick: () => change(() => { t.mediaId = [...app.libSel][0]; t.focusX = t.focusY = 0.5; t.zoom = 1; }) }, m ? "Replace with selected" : "Fill with selected"),
+    h("button", { class: "btn small", disabled: !app.libSel.size, title: "Use the photo selected in the library", onclick: () => change(() => { t.mediaId = [...app.libSel][0]; t.focusX = t.focusY = 0.5; t.zoom = 1; fitNewMedia(t); }) }, m ? "Replace with selected" : "Fill with selected"),
     m ? h("button", { class: "btn small", onclick: () => change(() => { t.mediaId = null; }) }, "Clear") : null,
     h("button", { class: "btn small danger", onclick: () => { change(() => { s.tiles = s.tiles.filter((x) => x.id !== t.id); }); selectItem(null); } }, "Delete box")));
   // swap two photos on this slide
@@ -109,6 +109,20 @@ function tilePanel(s, t) {
       }
       change(() => { t.fit = v; });
     })));
+    if (t.fit !== "stretch") {
+      const whole = t.fit === "fit";
+      kids.push(h("div", { class: "btn-row" },
+        h("button", { class: "btn small", title: whole ? "Show every photo and video in the show whole, so nothing is trimmed off" : "Make every photo and video in the show fill its box", onclick: async () => {
+          const n = app.project.slides.reduce((a, x) => a + x.tiles.filter((y) => y.mediaId).length, 0);
+          const ok = await confirmBox(whole ? "Show every photo whole?" : "Fill the box with every photo?",
+            whole ? `This sets all ${n} photos and videos in the show to Whole photo, so nothing is trimmed off. Any space around a photo is filled by the slide's background, and photos you add later are shown whole too. A photo with a slow zoom still moves in a little; set its Motion to None to keep every edge on screen. You can undo it.`
+              : `This sets all ${n} photos and videos in the show to Fill box. A photo that is a different shape from its box has its edges trimmed. You can undo it.`,
+            "Use for all", false);
+          if (!ok) return;
+          change((p) => setFitEverywhere(p, t.fit));
+          toast(whole ? "Every photo and video is now shown whole" : "Every photo and video now fills its box", "ok");
+        } }, "Use for every photo")));
+    }
     if (t.fit === "stretch") kids.push(h("div", { class: "note warn" }, "⚠ This photo is stretched to fit and is out of proportion. Choose Fill box or Whole photo to fix it."));
     if (t.fit !== "stretch") {
       kids.push(slider({ label: "Zoom", min: 1, max: 4, step: 0.01, value: t.zoom, fmt: (v) => `${Math.round(v * 100)}%`, oninput: live((v) => { t.zoom = v; }), onchange: endGesture }));
